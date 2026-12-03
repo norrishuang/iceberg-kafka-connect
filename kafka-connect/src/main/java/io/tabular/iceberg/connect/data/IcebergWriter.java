@@ -19,6 +19,7 @@
 package io.tabular.iceberg.connect.data;
 
 import io.tabular.iceberg.connect.IcebergSinkConfig;
+import io.tabular.iceberg.connect.RowMutationMode;
 import io.tabular.iceberg.connect.data.SchemaUpdate.Consumer;
 import java.io.IOException;
 import java.io.UncheckedIOException;
@@ -56,8 +57,31 @@ public class IcebergWriter implements RecordWriter {
   }
 
   private void initNewWriter() {
+    validateRowMutationMode();
     this.writer = Utilities.createTableWriter(table, tableName, config);
     this.recordConverter = new RecordConverter(table, config);
+  }
+
+  private void validateRowMutationMode() {
+    if (config.tablesCdcField() == null && !config.upsertModeEnabled()) {
+      // append-only, there are no row changes to commit
+      return;
+    }
+
+    RowMutationMode mode = config.tableConfig(tableName).rowMutationMode();
+    if (mode == null) {
+      mode = RowMutationMode.MERGE_ON_READ;
+    }
+
+    RowMutationModeSupport.warnOnTablePropertyMismatch(table, tableName, mode);
+
+    if (mode == RowMutationMode.COPY_ON_WRITE) {
+      RowMutationModeSupport.validateCopyOnWriteWriter(
+          table,
+          tableName,
+          Utilities.identifierFieldIds(table, tableName, config),
+          Utilities.dataFileFormat(Utilities.writerProperties(table, config)));
+    }
   }
 
   @Override

@@ -25,6 +25,7 @@ import org.apache.iceberg.PartitionKey;
 import org.apache.iceberg.PartitionSpec;
 import org.apache.iceberg.Schema;
 import org.apache.iceberg.StructLike;
+import org.apache.iceberg.data.GenericRecord;
 import org.apache.iceberg.data.InternalRecordWrapper;
 import org.apache.iceberg.data.Record;
 import org.apache.iceberg.io.BaseTaskWriter;
@@ -33,6 +34,7 @@ import org.apache.iceberg.io.FileWriterFactory;
 import org.apache.iceberg.io.OutputFileFactory;
 import org.apache.iceberg.relocated.com.google.common.collect.Sets;
 import org.apache.iceberg.types.TypeUtil;
+import org.apache.iceberg.util.StructLikeMap;
 
 abstract class BaseDeltaTaskWriter extends BaseTaskWriter<Record> {
 
@@ -42,6 +44,9 @@ abstract class BaseDeltaTaskWriter extends BaseTaskWriter<Record> {
   private final InternalRecordWrapper keyWrapper;
   private final RecordProjection keyProjection;
   private final boolean upsertMode;
+  // when set, the writer remembers which partition writer holds the latest row of each key, so a
+  // later change of the key is applied to that row even if the new row is in another partition
+  private final StructLikeMap<RowDataDeltaWriter> latestWriterByKey;
 
   BaseDeltaTaskWriter(
       PartitionSpec spec,
@@ -53,6 +58,30 @@ abstract class BaseDeltaTaskWriter extends BaseTaskWriter<Record> {
       Schema schema,
       Set<Integer> identifierFieldIds,
       boolean upsertMode) {
+    this(
+        spec,
+        format,
+        fileWriterFactory,
+        fileFactory,
+        io,
+        targetFileSize,
+        schema,
+        identifierFieldIds,
+        upsertMode,
+        false);
+  }
+
+  BaseDeltaTaskWriter(
+      PartitionSpec spec,
+      FileFormat format,
+      FileWriterFactory<Record> fileWriterFactory,
+      OutputFileFactory fileFactory,
+      FileIO io,
+      long targetFileSize,
+      Schema schema,
+      Set<Integer> identifierFieldIds,
+      boolean upsertMode,
+      boolean trackKeysAcrossPartitions) {
     super(spec, format, fileWriterFactory, fileFactory, io, targetFileSize);
     this.schema = schema;
     this.deleteSchema = TypeUtil.select(schema, Sets.newHashSet(identifierFieldIds));
@@ -60,6 +89,8 @@ abstract class BaseDeltaTaskWriter extends BaseTaskWriter<Record> {
     this.keyWrapper = new InternalRecordWrapper(deleteSchema.asStruct());
     this.keyProjection = RecordProjection.create(schema, deleteSchema);
     this.upsertMode = upsertMode;
+    this.latestWriterByKey =
+        trackKeysAcrossPartitions ? StructLikeMap.create(deleteSchema.asStruct()) : null;
   }
 
   abstract RowDataDeltaWriter route(Record row);
@@ -75,12 +106,46 @@ abstract class BaseDeltaTaskWriter extends BaseTaskWriter<Record> {
             ? ((RecordWrapper) row).op()
             : upsertMode ? Operation.UPDATE : Operation.INSERT;
     RowDataDeltaWriter writer = route(row);
+    if (latestWriterByKey == null) {
+      if (op == Operation.UPDATE || op == Operation.DELETE) {
+        writer.deleteKey(keyProjection.wrap(row));
+      }
+      if (op == Operation.UPDATE || op == Operation.INSERT) {
+        writer.write(row);
+      }
+    } else {
+      writeTrackingKeys(row, op, writer);
+    }
+  }
+
+  private void writeTrackingKeys(Record row, Operation op, RowDataDeltaWriter writer)
+      throws IOException {
+    // Invariant: per key there is at most one remaining row, held by the tracked writer, and an
+    // equality delete is only written while no row of the key is held. So every equality delete
+    // of this writer precedes every remaining row of the same key, in any partition.
+    StructLike key = copyKey(row);
+    RowDataDeltaWriter previous = latestWriterByKey.remove(key);
     if (op == Operation.UPDATE || op == Operation.DELETE) {
-      writer.deleteKey(keyProjection.wrap(row));
+      // the writer holding the latest row of the key turns this into a position delete of that
+      // row, otherwise an equality delete is written that the commit applies to the whole table
+      (previous != null ? previous : writer).deleteKey(keyProjection.wrap(row));
+    } else if (previous != null && previous != writer) {
+      // an insert replaces the latest row of the key, the same writer does that in write()
+      previous.deleteKey(keyProjection.wrap(row));
     }
     if (op == Operation.UPDATE || op == Operation.INSERT) {
       writer.write(row);
+      latestWriterByKey.put(key, writer);
     }
+  }
+
+  private StructLike copyKey(Record row) {
+    RecordProjection projected = keyProjection.wrap(row);
+    Record copy = GenericRecord.create(deleteSchema);
+    for (int pos = 0; pos < projected.size(); pos++) {
+      copy.set(pos, projected.get(pos, Object.class));
+    }
+    return keyWrapper.copyFor(copy);
   }
 
   class RowDataDeltaWriter extends BaseEqualityDeltaWriter {

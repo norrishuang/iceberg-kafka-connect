@@ -57,6 +57,7 @@ public class IcebergSinkConfig extends AbstractConfig {
   private static final String ID_COLUMNS = "id-columns";
   private static final String PARTITION_BY = "partition-by";
   private static final String COMMIT_BRANCH = "commit-branch";
+  private static final String ROW_MUTATION_MODE = "row-mutation-mode";
 
   private static final String CATALOG_PROP_PREFIX = "iceberg.catalog.";
   private static final String HADOOP_PROP_PREFIX = "iceberg.hadoop.";
@@ -72,6 +73,8 @@ public class IcebergSinkConfig extends AbstractConfig {
   private static final String TABLES_DEFAULT_COMMIT_BRANCH = "iceberg.tables.default-commit-branch";
   private static final String TABLES_DEFAULT_ID_COLUMNS = "iceberg.tables.default-id-columns";
   private static final String TABLES_DEFAULT_PARTITION_BY = "iceberg.tables.default-partition-by";
+  private static final String TABLES_DEFAULT_ROW_MUTATION_MODE =
+      "iceberg.tables.default-row-mutation-mode";
   private static final String TABLES_CDC_FIELD_PROP = "iceberg.tables.cdc-field";
   private static final String TABLES_UPSERT_MODE_ENABLED_PROP =
       "iceberg.tables.upsert-mode-enabled";
@@ -153,6 +156,17 @@ public class IcebergSinkConfig extends AbstractConfig {
         null,
         Importance.MEDIUM,
         "Default partition spec to use when creating tables, comma-separated");
+    configDef.define(
+        TABLES_DEFAULT_ROW_MUTATION_MODE,
+        Type.STRING,
+        RowMutationMode.MERGE_ON_READ.configValue(),
+        ConfigDef.CaseInsensitiveValidString.in(
+            RowMutationMode.MERGE_ON_READ.configValue(),
+            RowMutationMode.COPY_ON_WRITE.configValue()),
+        Importance.MEDIUM,
+        "Default mode for committing CDC and upsert row changes: merge-on-read (commit equality/"
+            + "position delete files) or copy-on-write (rewrite affected data files, commit no "
+            + "delete files). Iceberg table properties such as write.delete.mode are not used.");
     configDef.define(
         TABLES_CDC_FIELD_PROP,
         Type.STRING,
@@ -284,6 +298,24 @@ public class IcebergSinkConfig extends AbstractConfig {
     } else {
       throw new ConfigException("Must specify table name(s)");
     }
+
+    // validate table-specific row mutation modes eagerly, tables may be routed dynamically so
+    // the table configs are otherwise only parsed lazily
+    String modeSuffix = "." + ROW_MUTATION_MODE;
+    originalProps.forEach(
+        (key, value) -> {
+          if (key.startsWith(TABLE_PROP_PREFIX) && key.endsWith(modeSuffix)) {
+            parseRowMutationMode(key, value);
+          }
+        });
+  }
+
+  private static RowMutationMode parseRowMutationMode(String key, String value) {
+    try {
+      return RowMutationMode.fromConfigValue(value);
+    } catch (IllegalArgumentException e) {
+      throw new ConfigException(key, value, e.getMessage());
+    }
   }
 
   private void checkState(boolean condition, String msg) {
@@ -349,6 +381,11 @@ public class IcebergSinkConfig extends AbstractConfig {
     return getString(TABLES_DEFAULT_PARTITION_BY);
   }
 
+  public RowMutationMode tablesDefaultRowMutationMode() {
+    return parseRowMutationMode(
+        TABLES_DEFAULT_ROW_MUTATION_MODE, getString(TABLES_DEFAULT_ROW_MUTATION_MODE));
+  }
+
   public TableSinkConfig tableConfig(String tableName) {
     return tableConfigMap.computeIfAbsent(
         tableName,
@@ -369,7 +406,14 @@ public class IcebergSinkConfig extends AbstractConfig {
           String commitBranch =
               tableConfig.getOrDefault(COMMIT_BRANCH, tablesDefaultCommitBranch());
 
-          return new TableSinkConfig(routeRegex, idColumns, partitionBy, commitBranch);
+          String modeKey = TABLE_PROP_PREFIX + tableName + "." + ROW_MUTATION_MODE;
+          RowMutationMode rowMutationMode =
+              tableConfig.containsKey(ROW_MUTATION_MODE)
+                  ? parseRowMutationMode(modeKey, tableConfig.get(ROW_MUTATION_MODE))
+                  : tablesDefaultRowMutationMode();
+
+          return new TableSinkConfig(
+              routeRegex, idColumns, partitionBy, commitBranch, rowMutationMode);
         });
   }
 

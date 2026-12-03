@@ -31,6 +31,7 @@ The zip archive will be found under `./kafka-connect-runtime/build/distributions
 | iceberg.tables.default-commit-branch       | Default branch for commits, main is used if not specified                                                        |
 | iceberg.tables.default-id-columns          | Default comma-separated list of columns that identify a row in tables (primary key)                              |
 | iceberg.tables.default-partition-by        | Default comma-separated list of partition fields to use when creating tables                                     |
+| iceberg.tables.default-row-mutation-mode   | How CDC and upsert row changes are committed, `merge-on-read` (default) or `copy-on-write`, see below            |
 | iceberg.tables.cdc-field                   | Name of the field containing the CDC operation, `I`, `U`, or `D`, default is none                                |
 | iceberg.tables.upsert-mode-enabled         | Set to `true` to enable upsert mode, default is `false`                                                          |
 | iceberg.tables.auto-create-enabled         | Set to `true` to automatically create destination tables, default is `false`                                     |
@@ -40,6 +41,7 @@ The zip archive will be found under `./kafka-connect-runtime/build/distributions
 | iceberg.tables.auto-create-props.*         | Properties set on new tables during auto-create                                                                  |
 | iceberg.tables.write-props.*               | Properties passed through to Iceberg writer initialization, these take precedence                                |
 | iceberg.table.\<table name\>.commit-branch | Table-specific branch for commits, use `iceberg.tables.default-commit-branch` if not specified                   |
+| iceberg.table.\<table name\>.row-mutation-mode | Table-specific row mutation mode, use `iceberg.tables.default-row-mutation-mode` if not specified           |
 | iceberg.table.\<table name\>.id-columns    | Comma-separated list of columns that identify a row in the table (primary key)                                   |
 | iceberg.table.\<table name\>.partition-by  | Comma-separated list of partition fields to use when creating the table                                          |
 | iceberg.table.\<table name\>.route-regex   | The regex used to match a record's `routeField` to a table                                                       |
@@ -59,6 +61,131 @@ If `iceberg.tables.dynamic-enabled` is `false` (the default) then you must speci
 contain the name of the table. Enabling `iceberg.tables.upsert-mode-enabled` will cause all appends to be
 preceded by an equality delete. Both CDC and upsert mode require an Iceberg V2 table with identity fields
 defined.
+
+## Row mutation modes (merge-on-read and copy-on-write)
+
+When CDC (`iceberg.tables.cdc-field`) or upsert mode (`iceberg.tables.upsert-mode-enabled`) is enabled,
+the row mutation mode controls how updates and deletes are committed. Append-only writes are not affected.
+
+* `merge-on-read` (default, unchanged behavior): the coordinator commits the new data files together with
+  equality delete files for the changed keys and position delete files for rows replaced within the same
+  batch, using a single row delta. Readers apply the deletes at read time.
+* `copy-on-write`: the coordinator reads every live data file of the target branch that contains a changed
+  key, writes its remaining rows to new data files and replaces it, and commits the new rows, with a single
+  overwrite. No delete files are committed. Position deletes and deletion vectors scoped to a replaced file
+  are removed with it.
+
+**Choosing the mode.** The mode is only selected by connector configuration. The precedence is
+`iceberg.table.<table name>.row-mutation-mode`, then `iceberg.tables.default-row-mutation-mode`, then
+`merge-on-read`. Values are case-insensitive, invalid values fail the connector configuration.
+
+**Relationship to `write.delete.mode`, `write.update.mode` and `write.merge.mode`.** These Iceberg table
+properties tell engines such as Spark how to run `DELETE`, `UPDATE` and `MERGE`. The connector does not read
+them to choose its mode, so changing a table property never silently changes how the connector writes. If a
+table has one of these properties set to a different mode than the connector, the workers log a warning.
+To make other engines use the same mode for tables created by the connector, set the property with
+`iceberg.tables.auto-create-props.*`, for example:
+
+```
+"iceberg.tables.default-row-mutation-mode": "copy-on-write",
+"iceberg.tables.auto-create-props.write.delete.mode": "copy-on-write",
+"iceberg.tables.auto-create-props.write.update.mode": "copy-on-write",
+"iceberg.tables.auto-create-props.write.merge.mode": "copy-on-write",
+"iceberg.tables.auto-create-props.format-version": "2"
+```
+
+`auto-create-props` only sets table properties when a table is created; it has no effect on the connector mode.
+
+**Semantics.** The mode is applied when the coordinator commits, and in copy-on-write mode the workers
+also track keys across partitions, see below. The mode of a table can be changed by updating the connector
+configuration and restarting it. Existing equality deletes, position deletes and deletion vectors are applied
+when a file is rewritten.
+
+* In copy-on-write mode a key identifies one row in the whole table. An update or delete replaces the rows
+  of the key in all partitions and all partition specs of the table, so updates that move a key to another
+  partition and tables with evolved partition specs are supported. The remaining rows of a rewritten file
+  keep their partition and spec. Within one commit interval, a worker remembers which partition holds the
+  latest row of each key, so a change after a partition move replaces that row, and an insert of a key that
+  the worker already wrote replaces the earlier row.
+* Merge-on-read behavior is unchanged: its equality deletes only apply to data files of the same partition
+  spec and partition, so an update that moves a key to another partition, or rows in files of an older
+  partition spec, can leave the old row in place. Use copy-on-write, or partition only by columns derived
+  from the identifier columns (for example `bucket(id, 16)`), if keys can move between partitions.
+* On format version 3 tables, rows carried over into a rewritten file keep their `_row_id` and
+  `_last_updated_sequence_number`. Updated rows get new row IDs, as with merge-on-read.
+
+**Ordering and key affinity.** The connector does not know a global source order. The coordinator only
+knows the order of the results of one worker task (one producer writing to one control topic partition),
+which is the order in which that worker consumed its records. Copy-on-write therefore requires that **all
+changes of a key come from one source topic partition**, for example because the CDC source uses the
+primary key as the Kafka record key, and that the topic is not repartitioned while the connector runs.
+Results of one worker are applied in order, including the several results a worker sends when it flushes
+for schema evolution.
+
+Before it rewrites any existing data file, the coordinator rejects the copy-on-write commit of a table, and
+commits no snapshot for that table, when:
+
+* a key is changed by results of more than one worker producer in the same commit, because their order is
+  unknown. This happens if the key affinity requirement is violated. It can also happen after a task restart
+  or rebalance, if results sent before the restart were not committed yet and the same key changed again
+  after the restart.
+* a result contains an equality delete for a key in one partition and a row of the same key in another
+  partition, and was not written by a copy-on-write worker. This can only happen for results written
+  before the mode was changed from merge-on-read.
+* equality delete files of one commit use different equality fields.
+
+A rejected table commit is retried, and rejected again, on every commit cycle. The error names the table
+and key. It needs manual resolution; changing the mode to merge-on-read commits the pending results, but
+with the merge-on-read semantics described above, which may not be correct for the conflicting key.
+
+What a rejected (or otherwise failed) table commit means for the connector state:
+
+* **Table snapshot:** no snapshot is committed to the rejected table, so its snapshot summary, including
+  the stored control-topic offsets, is unchanged.
+* **Buffered responses:** the coordinator keeps the worker responses (`DataWritten` events) in memory and
+  includes them in the next commit cycle.
+* **Control-topic consumer offsets:** the coordinator only commits the offsets of its control-topic
+  consumer group after the commits of all tables in the cycle succeeded, so it does not advance them. After
+  a coordinator restart the responses are read again from the control topic.
+* **Source topic offsets:** these are not held back. A worker sends its responses and its source offsets
+  to the control group (`iceberg.control.group-id`) in one Kafka transaction when it answers a commit
+  request, and then also commits them to the Kafka Connect consumer group, before the coordinator commits
+  any table. The source records are not read again; their changes exist only in the durable control-topic
+  events and the files the workers wrote.
+* **Other tables:** tables are committed concurrently, so other tables of the same cycle may already have
+  committed snapshots. On the next cycle their responses are skipped using the control-topic offsets stored
+  in their snapshot summaries.
+* **Files:** the workers' data and delete files for the pending responses exist in table storage, but are not
+  referenced by the rejected table until a commit succeeds.
+
+**Commits, conflicts and retries.** The overwrite validates from the snapshot it was planned from and fails
+if a concurrent commit added data files that may contain a changed key, added deletes for a replaced file,
+or removed a replaced file (for example compaction). The data files rewritten by the failed attempt are
+deleted, the worker results are kept, and the next commit cycle plans again from the latest snapshot. If
+the commit state is unknown, nothing is deleted; the next cycle skips results that were already committed
+using the control-topic offsets stored in the snapshot summary, as in merge-on-read.
+
+**Requirements and rejected cases.** Copy-on-write fails with an error, instead of writing, for:
+
+* tables with format version 1,
+* tables without identifier fields or `id-columns`,
+* format version 3 tables that use a data file format other than Parquet.
+
+**Limitations and costs.**
+
+* The coordinator reads and rewrites the affected files during the commit. Files are pruned using the
+  column statistics and partitions of the changed keys (`int`, `long`, `string` and `uuid` key columns, up to
+  100,000 distinct values per column). Random keys prune poorly, so many files may be read. Keys of other
+  types are not used for pruning and every file is checked. The same filter is used for conflict detection,
+  so a broad filter also makes conflicts with concurrent writers more likely.
+* The changed keys of a commit are held in memory by the coordinator.
+* Large rewrites take longer than a merge-on-read commit. The coordinator does not poll the control topic
+  while committing, so you may need to raise `iceberg.kafka.max.poll.interval.ms` for very large tables.
+* The intermediate delete files the workers write, and new data files that were rewritten before commit,
+  are not referenced by the table. Remove them with the orphan file cleanup of your engine.
+* Rewritten files are not sorted by the table sort order.
+* To check ordering, the coordinator reads the key columns of all new data files of a commit, and keeps
+  the keys of the commit in memory.
 
 ## Kafka configuration
 

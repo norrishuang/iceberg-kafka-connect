@@ -124,7 +124,9 @@ public class CommitterImpl extends Channel implements Committer, AutoCloseable {
 
   private void throwExceptionIfCoordinatorIsTerminated() {
     if (maybeCoordinatorThread.map(CoordinatorThread::isTerminated).orElse(false)) {
-      throw new IllegalStateException("Coordinator unexpectedly terminated");
+      throw new IllegalStateException(
+          "Coordinator unexpectedly terminated",
+          maybeCoordinatorThread.map(CoordinatorThread::failure).orElse(null));
     }
   }
 

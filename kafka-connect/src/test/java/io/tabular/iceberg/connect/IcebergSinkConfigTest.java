@@ -60,6 +60,61 @@ public class IcebergSinkConfigTest {
   }
 
   @Test
+  public void testRowMutationModeDefaultIsMergeOnRead() {
+    Map<String, String> props =
+        ImmutableMap.of(
+            "iceberg.catalog.type", "rest",
+            "topics", "source-topic",
+            "iceberg.tables", "db.landing");
+    IcebergSinkConfig config = new IcebergSinkConfig(props);
+    assertThat(config.tablesDefaultRowMutationMode()).isEqualTo(RowMutationMode.MERGE_ON_READ);
+    assertThat(config.tableConfig("db.landing").rowMutationMode())
+        .isEqualTo(RowMutationMode.MERGE_ON_READ);
+  }
+
+  @Test
+  public void testRowMutationModePrecedence() {
+    Map<String, String> props =
+        ImmutableMap.of(
+            "iceberg.catalog.type", "rest",
+            "topics", "source-topic",
+            "iceberg.tables", "db.a,db.b",
+            "iceberg.tables.default-row-mutation-mode", "Copy-On-Write",
+            "iceberg.table.db.b.row-mutation-mode", "merge-on-read",
+            // table properties for other engines do not affect the connector mode
+            "iceberg.tables.auto-create-props.write.delete.mode", "merge-on-read");
+    IcebergSinkConfig config = new IcebergSinkConfig(props);
+    assertThat(config.tableConfig("db.a").rowMutationMode())
+        .isEqualTo(RowMutationMode.COPY_ON_WRITE);
+    assertThat(config.tableConfig("db.b").rowMutationMode())
+        .isEqualTo(RowMutationMode.MERGE_ON_READ);
+    assertThat(config.autoCreateProps()).containsEntry("write.delete.mode", "merge-on-read");
+  }
+
+  @Test
+  public void testInvalidRowMutationMode() {
+    Map<String, String> defaultProps =
+        ImmutableMap.of(
+            "iceberg.catalog.type", "rest",
+            "topics", "source-topic",
+            "iceberg.tables", "db.landing",
+            "iceberg.tables.default-row-mutation-mode", "cow");
+    assertThatThrownBy(() -> new IcebergSinkConfig(defaultProps))
+        .isInstanceOf(ConfigException.class)
+        .hasMessageContaining("iceberg.tables.default-row-mutation-mode");
+
+    Map<String, String> tableProps =
+        ImmutableMap.of(
+            "iceberg.catalog.type", "rest",
+            "topics", "source-topic",
+            "iceberg.tables", "db.landing",
+            "iceberg.table.db.landing.row-mutation-mode", "copy_on_write");
+    assertThatThrownBy(() -> new IcebergSinkConfig(tableProps))
+        .isInstanceOf(ConfigException.class)
+        .hasMessageContaining("iceberg.table.db.landing.row-mutation-mode");
+  }
+
+  @Test
   public void testStringToList() {
     List<String> result = IcebergSinkConfig.stringToList(null, ",");
     assertThat(result).isEmpty();

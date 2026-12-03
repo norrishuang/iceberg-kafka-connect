@@ -25,6 +25,7 @@ import static org.apache.iceberg.TableProperties.WRITE_TARGET_FILE_SIZE_BYTES;
 import static org.apache.iceberg.TableProperties.WRITE_TARGET_FILE_SIZE_BYTES_DEFAULT;
 
 import io.tabular.iceberg.connect.IcebergSinkConfig;
+import io.tabular.iceberg.connect.RowMutationMode;
 import java.io.IOException;
 import java.lang.reflect.InvocationTargetException;
 import java.net.URL;
@@ -64,6 +65,20 @@ public class Utilities {
   private static final Logger LOG = LoggerFactory.getLogger(Utilities.class.getName());
   private static final List<String> HADOOP_CONF_FILES =
       ImmutableList.of("core-site.xml", "hdfs-site.xml", "hive-site.xml");
+
+  /**
+   * File name suffix of files written by delta writers that track the latest row of each key across
+   * partitions, used in copy-on-write mode.
+   */
+  public static final String KEY_TRACKING_FILE_SUFFIX = "-kc-keyed";
+
+  /** Whether the file was written by a delta writer that tracks keys across partitions. */
+  public static boolean isKeyTrackingFile(String location) {
+    String name = location.substring(location.lastIndexOf('/') + 1);
+    int dot = name.indexOf('.');
+    String base = dot < 0 ? name : name.substring(0, dot);
+    return base.endsWith(KEY_TRACKING_FILE_SUFFIX);
+  }
 
   public static Catalog loadCatalog(IcebergSinkConfig config) {
     return CatalogUtil.buildIcebergCatalog(
@@ -154,28 +169,48 @@ public class Utilities {
     return getValueFromMap((Map<?, ?>) value, fields, idx + 1);
   }
 
-  public static TaskWriter<Record> createTableWriter(
-      Table table, String tableName, IcebergSinkConfig config) {
+  /** Table properties merged with the connector write properties, which take precedence. */
+  public static Map<String, String> writerProperties(Table table, IcebergSinkConfig config) {
     Map<String, String> tableProps = Maps.newHashMap(table.properties());
     tableProps.putAll(config.writeProps());
+    return tableProps;
+  }
 
-    String formatStr = tableProps.getOrDefault(DEFAULT_FILE_FORMAT, DEFAULT_FILE_FORMAT_DEFAULT);
-    FileFormat format = FileFormat.valueOf(formatStr.toUpperCase());
+  public static FileFormat dataFileFormat(Map<String, String> writerProps) {
+    String formatStr = writerProps.getOrDefault(DEFAULT_FILE_FORMAT, DEFAULT_FILE_FORMAT_DEFAULT);
+    return FileFormat.valueOf(formatStr.toUpperCase());
+  }
 
-    long targetFileSize =
-        PropertyUtil.propertyAsLong(
-            tableProps, WRITE_TARGET_FILE_SIZE_BYTES, WRITE_TARGET_FILE_SIZE_BYTES_DEFAULT);
+  public static long targetFileSize(Map<String, String> writerProps) {
+    return PropertyUtil.propertyAsLong(
+        writerProps, WRITE_TARGET_FILE_SIZE_BYTES, WRITE_TARGET_FILE_SIZE_BYTES_DEFAULT);
+  }
 
+  /**
+   * The identifier field IDs used for equality deletes, the table-specific id-columns config takes
+   * precedence over the table schema identifier fields.
+   */
+  public static Set<Integer> identifierFieldIds(
+      Table table, String tableName, IcebergSinkConfig config) {
     Set<Integer> identifierFieldIds = table.schema().identifierFieldIds();
 
     // override the identifier fields if the config is set
     List<String> idCols = config.tableConfig(tableName).idColumns();
-    if (!idCols.isEmpty()) {
+    if (idCols != null && !idCols.isEmpty()) {
       identifierFieldIds =
           idCols.stream()
               .map(colName -> table.schema().findField(colName).fieldId())
               .collect(toSet());
     }
+    return identifierFieldIds;
+  }
+
+  public static TaskWriter<Record> createTableWriter(
+      Table table, String tableName, IcebergSinkConfig config) {
+    Map<String, String> tableProps = writerProperties(table, config);
+    FileFormat format = dataFileFormat(tableProps);
+    long targetFileSize = targetFileSize(tableProps);
+    Set<Integer> identifierFieldIds = identifierFieldIds(table, tableName, config);
 
     FileWriterFactory<Record> writerFactory;
     if (identifierFieldIds == null || identifierFieldIds.isEmpty()) {
@@ -198,13 +233,22 @@ public class Utilities {
               .build();
     }
 
+    boolean rowChanges = config.tablesCdcField() != null || config.upsertModeEnabled();
+    boolean copyOnWrite =
+        rowChanges
+            && config.tableConfig(tableName).rowMutationMode() == RowMutationMode.COPY_ON_WRITE;
+
     // (partition ID + task ID + operation ID) must be unique
-    OutputFileFactory fileFactory =
+    OutputFileFactory.Builder fileFactoryBuilder =
         OutputFileFactory.builderFor(table, 1, System.currentTimeMillis())
             .defaultSpec(table.spec())
             .operationId(UUID.randomUUID().toString())
-            .format(format)
-            .build();
+            .format(format);
+    if (copyOnWrite) {
+      // marks files of writers that track keys across partitions, see BaseDeltaTaskWriter
+      fileFactoryBuilder.suffix(KEY_TRACKING_FILE_SUFFIX);
+    }
+    OutputFileFactory fileFactory = fileFactoryBuilder.build();
 
     TaskWriter<Record> writer;
     if (table.spec().isUnpartitioned()) {
@@ -247,7 +291,8 @@ public class Utilities {
                 targetFileSize,
                 table.schema(),
                 identifierFieldIds,
-                config.upsertModeEnabled());
+                config.upsertModeEnabled(),
+                copyOnWrite);
       }
     }
     return writer;

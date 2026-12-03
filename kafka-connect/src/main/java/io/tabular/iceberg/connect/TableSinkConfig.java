@@ -28,13 +28,25 @@ public class TableSinkConfig {
   private final List<String> idColumns;
   private final List<String> partitionBy;
   private final String commitBranch;
+  private final RowMutationMode rowMutationMode;
 
   public TableSinkConfig(
       Pattern routeRegex, List<String> idColumns, List<String> partitionBy, String commitBranch) {
+    this(routeRegex, idColumns, partitionBy, commitBranch, RowMutationMode.MERGE_ON_READ);
+  }
+
+  public TableSinkConfig(
+      Pattern routeRegex,
+      List<String> idColumns,
+      List<String> partitionBy,
+      String commitBranch,
+      RowMutationMode rowMutationMode) {
     this.routeRegex = routeRegex;
     this.idColumns = idColumns;
     this.partitionBy = partitionBy;
     this.commitBranch = commitBranch;
+    this.rowMutationMode =
+        rowMutationMode == null ? RowMutationMode.MERGE_ON_READ : rowMutationMode;
   }
 
   public Optional<Pattern> routeRegex() {
@@ -51,5 +63,10 @@ public class TableSinkConfig {
 
   public Optional<String> commitBranch() {
     return Optional.ofNullable(commitBranch);
+  }
+
+  /** The mode used to commit CDC/upsert row changes, never null. */
+  public RowMutationMode rowMutationMode() {
+    return rowMutationMode;
   }
 }

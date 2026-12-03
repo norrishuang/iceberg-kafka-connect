@@ -48,6 +48,30 @@ public class PartitionedDeltaWriter extends BaseDeltaTaskWriter {
       Schema schema,
       Set<Integer> identifierFieldIds,
       boolean upsertMode) {
+    this(
+        spec,
+        format,
+        fileWriterFactory,
+        fileFactory,
+        io,
+        targetFileSize,
+        schema,
+        identifierFieldIds,
+        upsertMode,
+        false);
+  }
+
+  PartitionedDeltaWriter(
+      PartitionSpec spec,
+      FileFormat format,
+      FileWriterFactory<Record> fileWriterFactory,
+      OutputFileFactory fileFactory,
+      FileIO io,
+      long targetFileSize,
+      Schema schema,
+      Set<Integer> identifierFieldIds,
+      boolean upsertMode,
+      boolean trackKeysAcrossPartitions) {
     super(
         spec,
         format,
@@ -57,7 +81,8 @@ public class PartitionedDeltaWriter extends BaseDeltaTaskWriter {
         targetFileSize,
         schema,
         identifierFieldIds,
-        upsertMode);
+        upsertMode,
+        trackKeysAcrossPartitions);
     this.partitionKey = new PartitionKey(spec, schema);
   }
 

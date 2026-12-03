@@ -23,6 +23,8 @@ import static java.util.stream.Collectors.toList;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import io.tabular.iceberg.connect.IcebergSinkConfig;
+import io.tabular.iceberg.connect.RowMutationMode;
+import io.tabular.iceberg.connect.data.Utilities;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.time.Duration;
@@ -50,6 +52,7 @@ import org.apache.iceberg.connect.events.TableReference;
 import org.apache.iceberg.exceptions.NoSuchTableException;
 import org.apache.iceberg.relocated.com.google.common.collect.ImmutableMap;
 import org.apache.iceberg.relocated.com.google.common.collect.Lists;
+import org.apache.iceberg.relocated.com.google.common.collect.Maps;
 import org.apache.iceberg.util.Tasks;
 import org.apache.iceberg.util.ThreadPools;
 import org.apache.kafka.clients.admin.MemberDescription;
@@ -243,6 +246,21 @@ public class Coordinator extends Channel implements AutoCloseable {
         }
 
         transaction.commitTransaction();
+      } else if (rowMutationMode(tableIdentifier) == RowMutationMode.COPY_ON_WRITE) {
+        Map<String, String> snapshotProps = Maps.newHashMap();
+        snapshotProps.put(snapshotOffsetsProp, offsetsJson);
+        snapshotProps.put(COMMIT_ID_SNAPSHOT_PROP, commitState.currentCommitId().toString());
+        if (vtts != null) {
+          snapshotProps.put(VTTS_SNAPSHOT_PROP, Long.toString(vtts.toInstant().toEpochMilli()));
+        }
+        // the batches keep the order in which the worker results were received, which matters
+        // when the same key is changed by more than one result of the commit
+        new CopyOnWriteCommit(
+                table,
+                tableIdentifier.toString(),
+                branch.orElse(null),
+                Utilities.writerProperties(table, config))
+            .commit(CopyOnWriteCommit.batches(filteredEnvelopeList), snapshotProps);
       } else {
         RowDelta deltaOp = table.newRowDelta();
         branch.ifPresent(deltaOp::toBranch);
@@ -274,6 +292,11 @@ public class Coordinator extends Channel implements AutoCloseable {
           commitState.currentCommitId(),
           vtts);
     }
+  }
+
+  private RowMutationMode rowMutationMode(TableIdentifier tableIdentifier) {
+    RowMutationMode mode = config.tableConfig(tableIdentifier.toString()).rowMutationMode();
+    return mode == null ? RowMutationMode.MERGE_ON_READ : mode;
   }
 
   private Snapshot latestSnapshot(Table table, String branch) {

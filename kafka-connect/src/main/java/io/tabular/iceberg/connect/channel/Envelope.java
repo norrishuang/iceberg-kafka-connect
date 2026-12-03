@@ -24,11 +24,17 @@ public class Envelope {
   private final Event event;
   private final int partition;
   private final long offset;
+  private final String key;
 
   public Envelope(Event event, int partition, long offset) {
+    this(event, partition, offset, null);
+  }
+
+  public Envelope(Event event, int partition, long offset, String key) {
     this.event = event;
     this.partition = partition;
     this.offset = offset;
+    this.key = key;
   }
 
   public Event event() {
@@ -41,5 +47,13 @@ public class Envelope {
 
   public long offset() {
     return offset;
+  }
+
+  /**
+   * The key of the control topic record, which is the producer ID of the sender, or null if not
+   * known. Events with the same key on the same control topic partition are in send order.
+   */
+  public String key() {
+    return key;
   }
 }

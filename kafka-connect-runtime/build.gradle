@@ -37,6 +37,11 @@ dependencies {
     exclude group: "org.apache.hadoop.thirdparty", module: "hadoop-shaded-protobuf_3_7"
     exclude group: "org.eclipse.jetty"
   }
+  // parquet-hadoop's ParquetReadOptions needs org.apache.hadoop.mapreduce.lib.input.FileInputFormat
+  // to read Parquet files (e.g. copy-on-write commits), only the jar itself is needed
+  runtimeOnly(libs.hadoop.mapreduce.client.core) {
+    transitive = false
+  }
   runtimeOnly libs.bundles.iceberg.ext
 
   hive libs.iceberg.hive.metastore
@@ -149,5 +154,9 @@ installHiveDist.dependsOn processResources
 
 // build the install before test so it can be installed into kafka connect
 test.dependsOn installDist
+
+// the distribution classpath test runs against the assembled zip
+test.dependsOn distZip
+test.systemProperty "iceberg.connect.dist.zip", distZip.archiveFile.get().asFile.absolutePath
 
 assemble.dependsOn distZip, hiveDistZip

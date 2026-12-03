@@ -27,6 +27,7 @@ public class CoordinatorThread extends Thread {
 
   private Coordinator coordinator;
   private volatile boolean terminated;
+  private volatile Throwable failure;
 
   public CoordinatorThread(Coordinator coordinator) {
     super(THREAD_NAME);
@@ -35,25 +36,62 @@ public class CoordinatorThread extends Thread {
 
   @Override
   public void run() {
-    while (!terminated) {
-      try {
+    try {
+      while (!terminated) {
         coordinator.process();
-      } catch (Exception e) {
-        LOG.error("Coordinator error during process, exiting thread", e);
-        terminated = true;
       }
+    } catch (Exception e) {
+      failure = e;
+      LOG.error("Coordinator error during process, exiting thread", e);
+    } catch (Throwable t) {
+      // fatal errors (e.g. NoClassDefFoundError) are recorded and rethrown, not swallowed
+      failure = t;
+      LOG.error("Coordinator fatal error during process, exiting thread", t);
+      throw t;
+    } finally {
+      // set before closing so tasks detect the exit even if closing blocks or fails
+      terminated = true;
+      closeCoordinator();
     }
+  }
 
+  private void closeCoordinator() {
     try {
       coordinator.close();
-    } catch (Exception e) {
-      LOG.error("Coordinator error during stop, ignoring", e);
+    } catch (Throwable t) {
+      Throwable cause = failure;
+      if (cause instanceof Error) {
+        // the fatal process error is already propagating, keep it and attach the close failure
+        if (cause != t) {
+          cause.addSuppressed(t);
+        }
+        LOG.error("Coordinator error during stop after fatal error", t);
+      } else if (t instanceof Error) {
+        // never swallow a fatal close error, it replaces any ordinary process exception
+        if (cause != null && cause != t) {
+          t.addSuppressed(cause);
+        }
+        failure = t;
+        LOG.error("Coordinator fatal error during stop", t);
+        throw (Error) t;
+      } else {
+        if (cause != null && cause != t) {
+          cause.addSuppressed(t);
+        }
+        LOG.error("Coordinator error during stop, ignoring", t);
+      }
+    } finally {
+      coordinator = null;
     }
-    coordinator = null;
   }
 
   public boolean isTerminated() {
     return terminated;
+  }
+
+  /** The exception or error that ended the coordinator thread abnormally, or null. */
+  public Throwable failure() {
+    return failure;
   }
 
   public void terminate() {
