@@ -21,10 +21,12 @@ package io.tabular.iceberg.connect;
 import static java.util.stream.Collectors.toList;
 
 import java.io.InputStream;
+import java.net.URI;
 import java.nio.file.Files;
 import java.nio.file.Paths;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Properties;
 import java.util.regex.Pattern;
@@ -67,6 +69,10 @@ public class IcebergSinkConfig extends AbstractConfig {
   private static final String WRITE_PROP_PREFIX = "iceberg.table.write-props.";
 
   private static final String CATALOG_NAME_PROP = "iceberg.catalog";
+  private static final String S3TABLES_PUT_ROWS_ENABLED_PROP = "iceberg.s3tables.put-rows.enabled";
+  private static final String S3TABLES_BUCKET_ARN_PROP = "iceberg.s3tables.table-bucket-arn";
+  private static final String S3TABLES_BATCH_BYTES_PROP = "iceberg.s3tables.batch.max-bytes";
+  private static final String S3TABLES_BATCH_ROWS_PROP = "iceberg.s3tables.batch.max-rows";
   private static final String TABLES_PROP = "iceberg.tables";
   private static final String TABLES_DYNAMIC_PROP = "iceberg.tables.dynamic-enabled";
   private static final String TABLES_ROUTE_FIELD_PROP = "iceberg.tables.route-field";
@@ -120,6 +126,19 @@ public class IcebergSinkConfig extends AbstractConfig {
 
   private static ConfigDef newConfigDef() {
     ConfigDef configDef = new ConfigDef();
+    configDef.define(
+        S3TABLES_PUT_ROWS_ENABLED_PROP, Type.BOOLEAN, true, Importance.MEDIUM,
+        "Automatically use PutRows for compatible S3 Tables append workloads");
+    configDef.define(
+        S3TABLES_BUCKET_ARN_PROP, Type.STRING, null, Importance.MEDIUM,
+        "S3 table bucket ARN for PutRows; defaults to iceberg.catalog.warehouse");
+    configDef.define(
+        S3TABLES_BATCH_BYTES_PROP, Type.INT, 4 * 1024 * 1024,
+        ConfigDef.Range.between(1, 50 * 1024 * 1024), Importance.MEDIUM,
+        "Maximum uncompressed PutRows payload size in bytes");
+    configDef.define(
+        S3TABLES_BATCH_ROWS_PROP, Type.INT, 5000, ConfigDef.Range.between(1, 500000),
+        Importance.MEDIUM, "Maximum rows in one PutRows request");
     configDef.define(
         TABLES_PROP,
         Type.LIST,
@@ -299,6 +318,29 @@ public class IcebergSinkConfig extends AbstractConfig {
       throw new ConfigException("Must specify table name(s)");
     }
 
+    if (s3TablesWriteEnabled()) {
+      checkState(
+          s3TablesBucketArn() != null
+              && s3TablesBucketArn().matches(
+                  "arn:aws(?:-[a-z0-9-]+)?:s3tables:[a-z0-9-]+:[0-9]{12}:bucket/[a-z0-9_-]+"),
+          "PutRows requires an S3 Tables bucket ARN in iceberg.s3tables.table-bucket-arn "
+              + "or iceberg.catalog.warehouse");
+      String warehouse = catalogProps.get("warehouse");
+      if (warehouse != null && warehouse.startsWith("arn:") && warehouse.contains(":s3tables:")) {
+        checkState(
+            warehouse.equals(s3TablesBucketArn()),
+            "PutRows table bucket ARN must match iceberg.catalog.warehouse");
+      }
+      checkState(
+          s3TablesBucketArn().split(":")[3].equals(s3TablesCatalogRegion()),
+          "PutRows table bucket ARN region must match iceberg.catalog.uri");
+      LOG.warn(
+          "Selected S3 Tables PutRows for append writes: delivery is at least once, "
+              + "and offsets use the Kafka Connect consumer group");
+    } else if (s3TablesCatalogRegion() != null) {
+      LOG.info("Using the Iceberg writer for S3 Tables: {}", putRowsDisabledReason());
+    }
+
     // validate table-specific row mutation modes eagerly, tables may be routed dynamically so
     // the table configs are otherwise only parsed lazily
     String modeSuffix = "." + ROW_MUTATION_MODE;
@@ -335,6 +377,68 @@ public class IcebergSinkConfig extends AbstractConfig {
 
   public Map<String, String> catalogProps() {
     return catalogProps;
+  }
+
+  public boolean s3TablesWriteEnabled() {
+    return s3TablesCatalogRegion() != null && putRowsDisabledReason() == null;
+  }
+
+  private String putRowsDisabledReason() {
+    if (!getBoolean(S3TABLES_PUT_ROWS_ENABLED_PROP)) {
+      return "PutRows is disabled";
+    }
+    if (tablesCdcField() != null || upsertModeEnabled()) {
+      return "CDC or upsert is enabled";
+    }
+    if (evolveSchemaEnabled()) {
+      return "automatic schema evolution is enabled";
+    }
+    if (tablesDefaultCommitBranch() != null
+        || originalProps.keySet().stream()
+            .anyMatch(key -> key.startsWith(TABLE_PROP_PREFIX) && key.endsWith("." + COMMIT_BRANCH))) {
+      return "an Iceberg branch is configured";
+    }
+    return null;
+  }
+
+  private String s3TablesCatalogRegion() {
+    String catalogUri = catalogProps.get("uri");
+    if (catalogUri == null) {
+      return null;
+    }
+    try {
+      URI uri = URI.create(catalogUri);
+      String host = uri.getHost();
+      if (!"https".equalsIgnoreCase(uri.getScheme())
+          || host == null
+          || uri.getUserInfo() != null
+          || uri.getQuery() != null
+          || uri.getFragment() != null
+          || (uri.getPort() != -1 && uri.getPort() != 443)
+          || !("/iceberg".equals(uri.getPath()) || "/iceberg/".equals(uri.getPath()))) {
+        return null;
+      }
+      String normalizedHost = host.toLowerCase(Locale.ROOT);
+      if (!normalizedHost.matches("s3tables\\.[a-z0-9-]+\\.amazonaws\\.com(?:\\.cn)?")) {
+        return null;
+      }
+      return normalizedHost.split("\\.")[1];
+    } catch (IllegalArgumentException e) {
+      return null;
+    }
+  }
+
+  public String s3TablesBucketArn() {
+    String bucketArn = getString(S3TABLES_BUCKET_ARN_PROP);
+    return bucketArn != null ? bucketArn : catalogProps.get("warehouse");
+  }
+
+  public int s3TablesBatchBytes() {
+    return getInt(S3TABLES_BATCH_BYTES_PROP);
+  }
+
+  public int s3TablesBatchRows() {
+    return getInt(S3TABLES_BATCH_ROWS_PROP);
   }
 
   public Map<String, String> hadoopProps() {

@@ -23,8 +23,11 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import java.util.List;
 import java.util.Map;
+import java.util.HashMap;
+import org.apache.kafka.common.TopicPartition;
 import org.apache.iceberg.relocated.com.google.common.collect.ImmutableMap;
 import org.apache.kafka.common.config.ConfigException;
+import org.apache.kafka.clients.consumer.OffsetAndMetadata;
 import org.junit.jupiter.api.Test;
 
 public class IcebergSinkConfigTest {
@@ -57,6 +60,92 @@ public class IcebergSinkConfigTest {
             "iceberg.tables", "db.landing");
     IcebergSinkConfig config = new IcebergSinkConfig(props);
     assertThat(config.commitIntervalMs()).isEqualTo(300_000);
+    assertThat(config.s3TablesWriteEnabled()).isFalse();
+  }
+
+  @Test
+  public void testS3TablesModeValidation() {
+    Map<String, String> props = new HashMap<>();
+    props.put("iceberg.catalog.type", "rest");
+    props.put("iceberg.catalog.uri", "https://s3tables.us-east-1.amazonaws.com/iceberg");
+    props.put("iceberg.catalog.warehouse", "arn:aws:s3tables:us-east-1:123456789012:bucket/test");
+    props.put("iceberg.tables", "db.landing");
+    IcebergSinkConfig config = new IcebergSinkConfig(props);
+    assertThat(config.s3TablesBucketArn()).isEqualTo(props.get("iceberg.catalog.warehouse"));
+    assertThat(config.s3TablesWriteEnabled()).isTrue();
+
+    for (String incompatible :
+        List.of(
+            "iceberg.tables.cdc-field",
+            "iceberg.tables.upsert-mode-enabled",
+            "iceberg.tables.evolve-schema-enabled",
+            "iceberg.tables.default-commit-branch",
+            "iceberg.table.db.landing.commit-branch")) {
+      Map<String, String> fallback = new HashMap<>(props);
+      fallback.put(incompatible, incompatible.endsWith("enabled") ? "true" : "op");
+      assertThat(new IcebergSinkConfig(fallback).s3TablesWriteEnabled())
+          .as(incompatible)
+          .isFalse();
+    }
+    Map<String, String> disabled = new HashMap<>(props);
+    disabled.put("iceberg.s3tables.put-rows.enabled", "false");
+    assertThat(new IcebergSinkConfig(disabled).s3TablesWriteEnabled()).isFalse();
+    Map<String, String> autoCreate = new HashMap<>(props);
+    autoCreate.put("iceberg.tables.auto-create-enabled", "true");
+    assertThat(new IcebergSinkConfig(autoCreate).s3TablesWriteEnabled()).isTrue();
+    Map<String, String> wrongRegion = new HashMap<>(props);
+    wrongRegion.put("iceberg.catalog.uri", "https://s3tables.us-west-2.amazonaws.com/iceberg");
+    assertThatThrownBy(() -> new IcebergSinkConfig(wrongRegion))
+        .isInstanceOf(ConfigException.class)
+        .hasMessageContaining("region must match");
+    props.put("iceberg.s3tables.table-bucket-arn",
+        "arn:aws:s3tables:us-east-1:123456789012:bucket/other");
+    assertThatThrownBy(() -> new IcebergSinkConfig(props))
+        .isInstanceOf(ConfigException.class)
+        .hasMessageContaining("must match");
+  }
+
+  @Test
+  public void testOnlyOfficialS3TablesEndpointsAreDetected() {
+    Map<String, String> props = new HashMap<>();
+    props.put("iceberg.catalog.type", "rest");
+    props.put("iceberg.catalog.warehouse", "arn:aws:s3tables:us-east-1:123456789012:bucket/test");
+    props.put("iceberg.tables", "db.landing");
+    for (String endpoint :
+        List.of(
+            "https://s3tables.us-east-1.amazonaws.com/iceberg",
+            "https://S3TABLES.us-east-1.amazonaws.com/iceberg/",
+            "https://s3tables.us-east-1.amazonaws.com:443/iceberg")) {
+      props.put("iceberg.catalog.uri", endpoint);
+      assertThat(new IcebergSinkConfig(props).s3TablesWriteEnabled()).as(endpoint).isTrue();
+    }
+    for (String endpoint :
+        List.of(
+            "https://s3tables.us-east-1.amazonaws.com.evil.example/iceberg",
+            "https://other-s3tables.us-east-1.amazonaws.com/iceberg",
+            "https://s3tables.us-east-1.amazonaws.com/other",
+            "http://s3tables.us-east-1.amazonaws.com/iceberg",
+            "https://s3tables.us-east-1.amazonaws.com/iceberg?next=other",
+            "not a url")) {
+      props.put("iceberg.catalog.uri", endpoint);
+      assertThat(new IcebergSinkConfig(props).s3TablesWriteEnabled()).as(endpoint).isFalse();
+    }
+  }
+
+  @Test
+  public void testPreCommitUsesConnectOffsetsOnlyForPutRows() {
+    Map<String, String> props = new HashMap<>();
+    props.put("iceberg.catalog.type", "rest");
+    props.put("iceberg.catalog.warehouse", "arn:aws:s3tables:us-east-1:123456789012:bucket/test");
+    props.put("iceberg.tables", "db.landing");
+    Map<TopicPartition, OffsetAndMetadata> offsets =
+        Map.of(new TopicPartition("events", 0), new OffsetAndMetadata(42));
+    IcebergSinkTask task = new IcebergSinkTask();
+    task.start(props);
+    assertThat(task.preCommit(offsets)).isEmpty();
+    props.put("iceberg.catalog.uri", "https://s3tables.us-east-1.amazonaws.com/iceberg");
+    task.start(props);
+    assertThat(task.preCommit(offsets)).isEqualTo(offsets);
   }
 
   @Test

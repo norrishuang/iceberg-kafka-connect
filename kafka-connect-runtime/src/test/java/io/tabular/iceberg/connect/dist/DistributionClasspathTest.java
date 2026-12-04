@@ -21,17 +21,24 @@ package io.tabular.iceberg.connect.dist;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.sun.net.httpserver.HttpServer;
 import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
+import java.lang.reflect.InvocationTargetException;
 import java.net.URL;
 import java.net.URLClassLoader;
+import java.net.InetSocketAddress;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.util.Enumeration;
 import java.util.List;
 import java.util.concurrent.Callable;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 import java.util.zip.ZipEntry;
@@ -96,6 +103,22 @@ class DistributionClasspathTest {
   }
 
   @Test
+  public void testManifestMatchesBuildVersionAndDeliveryGuarantees() throws IOException {
+    try (ZipFile zip = new ZipFile(System.getProperty(DIST_ZIP_PROP))) {
+      ZipEntry manifest =
+          zip.stream()
+              .filter(entry -> entry.getName().endsWith("/manifest.json"))
+              .findFirst()
+              .orElseThrow(() -> new AssertionError("Distribution manifest is missing"));
+      JsonNode metadata = new ObjectMapper().readTree(zip.getInputStream(manifest));
+      assertThat(metadata.path("version").asText())
+          .isEqualTo(System.getProperty("iceberg.connect.dist.version"));
+      assertThat(metadata.path("features").path("delivery_guarantee").toString())
+          .contains("\"at_least_once\"", "\"exactly_once\"");
+    }
+  }
+
+  @Test
   public void testDistributionLoadsParquetMapReduceClass() throws Exception {
     Class<?> fileInputFormat = Class.forName(FILE_INPUT_FORMAT, true, distLoader);
     assertThat(fileInputFormat.getClassLoader()).isSameAs(distLoader);
@@ -106,6 +129,123 @@ class DistributionClasspathTest {
     Class<?> parquetInputFormat =
         Class.forName("org.apache.parquet.hadoop.ParquetInputFormat", true, distLoader);
     assertThat(fileInputFormat.isAssignableFrom(parquetInputFormat)).isTrue();
+  }
+
+  @Test
+  public void testDistributionUsesOneAwsSdkAndSendsPutRows() throws Exception {
+    long definitions = 0;
+    for (Path jar : libJars) {
+      try (ZipFile zip = new ZipFile(jar.toFile())) {
+        if (zip.getEntry("software/amazon/awssdk/core/SdkBytes.class") != null) {
+          definitions++;
+        }
+      }
+    }
+    assertThat(definitions).as("AWS SDK core must not be shadowed by a bundled copy").isEqualTo(1);
+    assertThat(Class.forName("org.apache.iceberg.aws.s3.S3FileIO", true, distLoader)).isNotNull();
+    assertThat(Class.forName(
+        "software.amazon.awssdk.s3accessgrants.plugin.S3AccessGrantsPlugin", true, distLoader))
+        .isNotNull();
+    try (ProbeLoader probeLoader = new ProbeLoader(distLoader)) {
+      Class<?> probeClass = probeLoader.loadClass(DistributionS3TablesProbe.class.getName());
+      @SuppressWarnings("unchecked")
+      Callable<List<String>> probe =
+          (Callable<List<String>>) probeClass.getConstructor().newInstance();
+      ClassLoader previous = Thread.currentThread().getContextClassLoader();
+      Thread.currentThread().setContextClassLoader(probeLoader);
+      try {
+        assertThat(probe.call()).containsExactly("1", "true", "{\"id\":1}\n");
+      } finally {
+        Thread.currentThread().setContextClassLoader(previous);
+      }
+    }
+  }
+
+  @Test
+  public void testS3TablesClientWithWorkerContextClassLoader() throws Exception {
+    URL[] urls = libJars.stream().map(DistributionClasspathTest::toUrl).toArray(URL[]::new);
+    URL workerBundle = new File(System.getProperty("iceberg.connect.worker.aws.bundle")).toURI().toURL();
+    HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+    AtomicReference<String> received = new AtomicReference<>();
+    AtomicReference<Boolean> checksum = new AtomicReference<>(false);
+    server.createContext(
+        "/",
+        exchange -> {
+          received.set(new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8));
+          checksum.set(
+              exchange.getRequestHeaders().keySet().stream()
+                  .anyMatch(key -> key.toLowerCase(java.util.Locale.ROOT).startsWith("x-amz-checksum-")));
+          byte[] response = "{\"acceptedRows\":1}".getBytes(StandardCharsets.UTF_8);
+          exchange.getResponseHeaders().add("Content-Type", "application/json");
+          exchange.sendResponseHeaders(200, response.length);
+          try (java.io.OutputStream body = exchange.getResponseBody()) {
+            body.write(response);
+          }
+        });
+    server.start();
+    String[] properties = {"aws.endpointUrl.s3tables", "aws.accessKeyId", "aws.secretAccessKey"};
+    String[] oldValues = new String[properties.length];
+    for (int i = 0; i < properties.length; i++) {
+      oldValues[i] = System.getProperty(properties[i]);
+    }
+    System.setProperty(properties[0], "http://127.0.0.1:" + server.getAddress().getPort());
+    System.setProperty(properties[1], "test-access-key");
+    System.setProperty(properties[2], "test-secret-key");
+    try (URLClassLoader workerLoader =
+            new URLClassLoader(
+                "worker", new URL[] {workerBundle}, ClassLoader.getPlatformClassLoader());
+        URLClassLoader pluginLoader =
+            new URLClassLoader("plugin", urls, workerLoader) {
+              @Override
+              protected Class<?> loadClass(String name, boolean resolve)
+                  throws ClassNotFoundException {
+                if (name.startsWith("software.amazon.awssdk.")
+                    || name.equals("io.tabular.iceberg.connect.data.S3TablesClientFactory")) {
+                  synchronized (getClassLoadingLock(name)) {
+                    Class<?> found = findLoadedClass(name);
+                    if (found == null) {
+                      try {
+                        found = findClass(name);
+                      } catch (ClassNotFoundException ignored) {
+                        found = super.loadClass(name, false);
+                      }
+                    }
+                    if (resolve) {
+                      resolveClass(found);
+                    }
+                    return found;
+                  }
+                }
+                return super.loadClass(name, resolve);
+              }
+            };
+        ProbeLoader probeLoader = new ProbeLoader(pluginLoader)) {
+      Class<?> probeClass =
+          probeLoader.loadClass(DistributionS3TablesClassloaderProbe.class.getName());
+      ClassLoader previous = Thread.currentThread().getContextClassLoader();
+      Thread.currentThread().setContextClassLoader(workerLoader);
+      try {
+        assertThatThrownBy(() -> probeClass.getMethod("defaultClient").invoke(null))
+            .isInstanceOf(InvocationTargetException.class)
+            .hasCauseInstanceOf(java.util.ServiceConfigurationError.class);
+        @SuppressWarnings("unchecked")
+        Callable<String> probe = (Callable<String>) probeClass.getConstructor().newInstance();
+        assertThat(probe.call()).isEqualTo("1");
+        assertThat(received.get()).isEqualTo("{\"id\":1}\n");
+        assertThat(checksum.get()).isTrue();
+      } finally {
+        Thread.currentThread().setContextClassLoader(previous);
+      }
+    } finally {
+      server.stop(0);
+      for (int i = 0; i < properties.length; i++) {
+        if (oldValues[i] == null) {
+          System.clearProperty(properties[i]);
+        } else {
+          System.setProperty(properties[i], oldValues[i]);
+        }
+      }
+    }
   }
 
   @Test
@@ -177,7 +317,10 @@ class DistributionClasspathTest {
 
     @Override
     protected Class<?> findClass(String name) throws ClassNotFoundException {
-      if (!name.equals(DistributionParquetProbe.class.getName())) {
+      if (!name.equals(DistributionParquetProbe.class.getName())
+          && !name.equals(DistributionS3TablesProbe.class.getName())
+          && !name.equals(DistributionS3TablesClassloaderProbe.class.getName())
+          && !name.startsWith(DistributionS3TablesProbe.class.getName() + "$")) {
         throw new ClassNotFoundException(name);
       }
       String resource = name.replace('.', '/') + ".class";

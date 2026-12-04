@@ -11,12 +11,15 @@ jackson-ver = "2.14.2"
 junit-ver = "5.10.0"
 kafka-ver = "3.5.1"
 slf4j-ver = "1.7.36"
+aws-sdk-ver = "2.59.16"
 testcontainers-ver = "1.17.6"
 
 
 
 [libraries]
 avro = { module = "org.apache.avro:avro", version.ref = "avro-ver" }
+aws-s3tables = { module = "software.amazon.awssdk:s3tables", version.ref = "aws-sdk-ver" }
+aws-apache5-client = { module = "software.amazon.awssdk:apache5-client", version.ref = "aws-sdk-ver" }
 bson = { module = "org.mongodb:bson", version.ref = "bson-ver"}
 hadoop-client = { module = "org.apache.hadoop:hadoop-client", version.ref = "hadoop-ver" }
 hadoop-common = { module = "org.apache.hadoop:hadoop-common", version.ref = "hadoop-ver" }
@@ -63,7 +66,7 @@ palantir-gradle = "com.palantir.baseline:gradle-baseline-java:4.42.0"
 
 [bundles]
 iceberg = ["iceberg-api", "iceberg-common", "iceberg-core", "iceberg-data", "iceberg-guava", "iceberg-orc", "iceberg-parquet", "iceberg-kafka-connect-events"]
-iceberg-ext = ["iceberg-aws", "iceberg-aws-bundle", "iceberg-azure", "iceberg-azure-bundle", "iceberg-gcp","iceberg-gcp-bundle", "iceberg-nessie"]
+iceberg-ext = ["iceberg-aws", "iceberg-azure", "iceberg-azure-bundle", "iceberg-gcp","iceberg-gcp-bundle", "iceberg-nessie"]
 jackson = ["jackson-core", "jackson-databind"]
 kafka-connect = ["kafka-clients", "kafka-connect-api", "kafka-connect-json", "kafka-connect-transforms"]
 

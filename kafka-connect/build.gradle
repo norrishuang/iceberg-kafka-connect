@@ -4,6 +4,8 @@ dependencies {
   implementation libs.bundles.jackson
   implementation libs.avro
   implementation libs.slf4j
+  implementation libs.aws.s3tables
+  implementation libs.aws.apache5.client
   compileOnly libs.bundles.kafka.connect
 
   testImplementation(testFixtures(project(":iceberg-kafka-connect-events")))

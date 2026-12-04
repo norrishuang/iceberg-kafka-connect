@@ -20,6 +20,7 @@ package io.tabular.iceberg.connect;
 
 import io.tabular.iceberg.connect.channel.Task;
 import io.tabular.iceberg.connect.channel.TaskImpl;
+import io.tabular.iceberg.connect.channel.S3TablesTask;
 import io.tabular.iceberg.connect.data.Utilities;
 import java.util.Collection;
 import java.util.Map;
@@ -53,7 +54,7 @@ public class IcebergSinkTask extends SinkTask {
     // destroy any state if KC re-uses object
     clearObjectState();
 
-    task = new TaskImpl(context, config);
+    task = config.s3TablesWriteEnabled() ? new S3TablesTask(config) : new TaskImpl(context, config);
   }
 
   @Override
@@ -80,7 +81,7 @@ public class IcebergSinkTask extends SinkTask {
   @Override
   public Map<TopicPartition, OffsetAndMetadata> preCommit(
       Map<TopicPartition, OffsetAndMetadata> currentOffsets) {
-    return ImmutableMap.of();
+    return config.s3TablesWriteEnabled() ? currentOffsets : ImmutableMap.of();
   }
 
   @Override

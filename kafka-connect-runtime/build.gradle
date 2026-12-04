@@ -3,6 +3,7 @@ plugins {
 }
 
 configurations {
+  workerAwsBundle
   hive {
     extendsFrom runtimeClasspath
   }
@@ -13,13 +14,16 @@ configurations {
     resolutionStrategy.force "org.apache.hadoop.thirdparty:hadoop-shaded-guava:1.1.1-tabular"
     resolutionStrategy.eachDependency { details ->
       if (details.requested.group == "io.netty") {
-        details.useVersion "4.1.100.Final"
+        details.useVersion "4.1.138.Final"
       }
     }
   }
 }
 
 dependencies {
+  workerAwsBundle(libs.iceberg.aws.bundle) {
+    transitive = false
+  }
   implementation project(":iceberg-kafka-connect")
   implementation project(":iceberg-kafka-connect-transforms")
   implementation(libs.hadoop.common) {
@@ -43,6 +47,14 @@ dependencies {
     transitive = false
   }
   runtimeOnly libs.bundles.iceberg.ext
+  // Keep every AWS SDK module on the same version as the PutRows client. The Iceberg
+  // AWS bundle embeds SDK classes and would otherwise shadow those newer modules.
+  ["cloudwatch", "cloudwatch-metric-publisher", "crt-core", "dynamodb", "glue",
+   "http-auth-aws-crt", "iam", "kms", "lakeformation", "s3", "s3control",
+   "sso", "ssooidc", "sts"].each { service ->
+    runtimeOnly "software.amazon.awssdk:${service}:${libs.versions.aws.sdk.ver.get()}"
+  }
+  runtimeOnly "software.amazon.s3.accessgrants:aws-s3-accessgrants-java-plugin:2.4.1"
 
   hive libs.iceberg.hive.metastore
   hive(libs.hive.metastore) {
@@ -72,7 +84,8 @@ dependencies {
   }
 
   testImplementation libs.bundles.iceberg
-  testImplementation libs.iceberg.aws.bundle
+  testImplementation libs.aws.s3tables
+  testImplementation "software.amazon.awssdk:s3:${libs.versions.aws.sdk.ver.get()}"
   testImplementation libs.bundles.jackson
   testImplementation libs.bundles.kafka.connect
 
@@ -89,6 +102,7 @@ dependencies {
 }
 
 processResources {
+  inputs.property "version", project.version.toString()
   filter {
     it.replace("__VERSION__", project.version.toString())
   }
@@ -158,5 +172,9 @@ test.dependsOn installDist
 // the distribution classpath test runs against the assembled zip
 test.dependsOn distZip
 test.systemProperty "iceberg.connect.dist.zip", distZip.archiveFile.get().asFile.absolutePath
+test.systemProperty "iceberg.connect.dist.version", project.version.toString()
+test.doFirst {
+  systemProperty "iceberg.connect.worker.aws.bundle", configurations.workerAwsBundle.singleFile.absolutePath
+}
 
 assemble.dependsOn distZip, hiveDistZip

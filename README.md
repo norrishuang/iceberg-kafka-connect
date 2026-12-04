@@ -12,6 +12,72 @@ The Apache Iceberg Sink Connector for Kafka Connect is a sink connector for writ
 * Automatic table creation and schema evolution
 * Field name mapping via Iceberg’s column mapping functionality
 
+## S3 Tables PutRows write mode
+
+The connector automatically uses the S3 Tables PutRows API for an **append-only**
+destination when `iceberg.catalog.uri` is an AWS S3 Tables Iceberg REST endpoint and
+automatic schema evolution is disabled. It recognizes endpoints of
+the form `https://s3tables.<region>.amazonaws.com/iceberg` (also `.com.cn`, and an
+optional trailing slash). Other endpoints, including custom proxies and VPC endpoint
+hostnames, continue to use the regular Iceberg writer. PutRows uses the same static or
+dynamic table routing and Iceberg record conversion, and sends newline-delimited JSON
+in bounded batches. The connector logs the selected path at startup.
+
+```json
+{
+  "iceberg.tables": "gamedb.game_logs",
+  "iceberg.catalog.type": "rest",
+  "iceberg.catalog.uri": "https://s3tables.us-east-1.amazonaws.com/iceberg",
+  "iceberg.catalog.warehouse": "arn:aws:s3tables:us-east-1:123456789012:bucket/example-bucket",
+  "iceberg.catalog.rest.sigv4-enabled": "true",
+  "iceberg.catalog.rest.signing-name": "s3tables",
+  "iceberg.catalog.rest.signing-region": "us-east-1",
+  "iceberg.s3tables.batch.max-bytes": "4194304",
+  "iceberg.s3tables.batch.max-rows": "5000"
+}
+```
+
+The connector retains the regular Iceberg writer for CDC, upsert, automatic schema
+evolution, or a configured Iceberg branch. Set
+`iceberg.s3tables.put-rows.enabled=false` to retain that writer for any S3 Tables
+workload, including when Iceberg's coordinated exactly-once processing is required.
+This optional setting defaults to `true`; no write-mode setting is needed.
+
+Set `iceberg.s3tables.table-bucket-arn` if the bucket ARN is not supplied as
+`iceberg.catalog.warehouse`. It must identify the same bucket as the catalog. PutRows
+uses the AWS SDK default credentials chain and the region in the bucket ARN. It looks up
+the table ARN with `GetTable`, then uses PutRows; the caller needs `s3tables:GetTable`,
+`s3tables:GetTableData`, `s3tables:PutTableData`, `s3tables:GetTableMetadataLocation`
+and `s3tables:UpdateTableMetadataLocation`. SSE-KMS tables additionally require a key
+policy allowing the PutRows service principal to use the key. See the AWS PutRows setup
+documentation for the applicable policy and regional availability.
+
+The maximum configurable batch is 50 MiB and 500,000 rows. A row larger than the
+configured byte limit fails the task; increase the limit up to 50 MiB where necessary.
+The connector sends each Connect `put` batch synchronously, and Connect may commit the
+source offsets only after all its PutRows requests have succeeded. A successful PutRows
+response means the service has durably accepted the rows, not that an Iceberg snapshot
+is already queryable. Use `GetChannel` and a query to monitor the subsequent table commit.
+
+**Automatic selection changes delivery to at least once.** Retrying an ambiguous request, restarting before offset
+commit, or failing partway through a multi-table batch can duplicate accepted rows.
+PutRows does not deduplicate and there is no atomic transaction with Kafka offsets.
+Use a stable event key and downstream deduplication if duplicates are unacceptable.
+This mode does not use the connector's control topic, sink-managed offset group, or
+Iceberg snapshot offset checkpoints. When switching an existing connector, plan the
+cutover explicitly: the Kafka Connect group offset may differ from the Iceberg sink's
+control group offset. Reset or initialize the Connect group only after recording and
+reconciling both positions; otherwise the switch can replay or skip records.
+
+PutRows only appends. Existing schemas must match the input; automatic table creation
+is supported, but automatic schema evolution uses the regular writer. JSON map keys
+must be primitive Iceberg types; tombstones are ignored
+as in the regular writer. An absent dynamic destination fails the batch rather than
+silently dropping the record. Schema changes need to be coordinated with the service's
+buffered rows, as described in the AWS PutRows documentation. The existing record
+converter ignores source fields absent from the table schema when schema evolution is
+disabled; review the table schema before starting the connector.
+
 # Installation
 The Apache Iceberg Sink Connector is under active development, with early access builds available under
 [Releases](https://github.com/tabular-io/iceberg-kafka-connect/releases). You can build the connector
