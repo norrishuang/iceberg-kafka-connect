@@ -26,6 +26,7 @@ import java.util.Map;
 import java.util.HashMap;
 import org.apache.kafka.common.TopicPartition;
 import org.apache.iceberg.relocated.com.google.common.collect.ImmutableMap;
+import org.apache.iceberg.relocated.com.google.common.collect.Maps;
 import org.apache.kafka.common.config.ConfigException;
 import org.apache.kafka.clients.consumer.OffsetAndMetadata;
 import org.junit.jupiter.api.Test;
@@ -103,6 +104,45 @@ public class IcebergSinkConfigTest {
     assertThatThrownBy(() -> new IcebergSinkConfig(props))
         .isInstanceOf(ConfigException.class)
         .hasMessageContaining("must match");
+  }
+
+  @Test
+  public void testS3TablesPipelineLimits() {
+    Map<String, String> props = Maps.newHashMap();
+    props.put("iceberg.catalog.type", "rest");
+    props.put("iceberg.catalog.uri", "https://s3tables.us-east-1.amazonaws.com/iceberg");
+    props.put("iceberg.catalog.warehouse", "arn:aws:s3tables:us-east-1:123456789012:bucket/test");
+    props.put("iceberg.tables", "db.landing");
+    IcebergSinkConfig defaults = new IcebergSinkConfig(props);
+    assertThat(defaults.s3TablesBatchRows()).isEqualTo(5000);
+    assertThat(defaults.s3TablesLingerMs()).isEqualTo(1000);
+    assertThat(defaults.s3TablesMaxInFlightRequests()).isEqualTo(4);
+    assertThat(defaults.s3TablesBufferBytes()).isEqualTo(64L * 1024 * 1024);
+    assertThat(defaults.s3TablesBufferRows()).isEqualTo(200_000);
+    assertThat(defaults.s3TablesRequestTimeoutMs()).isEqualTo(60_000);
+    assertThat(defaults.s3TablesFlushTimeoutMs()).isEqualTo(30_000);
+
+    // the API model allows 500,000 rows, the documented quota is 100,000: cap, do not reject
+    Map<String, String> maxRows = Maps.newHashMap(props);
+    maxRows.put("iceberg.s3tables.batch.max-rows", "500000");
+    assertThat(new IcebergSinkConfig(maxRows).s3TablesBatchRows()).isEqualTo(100_000);
+    maxRows.put("iceberg.s3tables.batch.max-rows", "500001");
+    assertThatThrownBy(() -> new IcebergSinkConfig(maxRows)).isInstanceOf(ConfigException.class);
+
+    Map<String, String> maxBytes = Maps.newHashMap(props);
+    maxBytes.put("iceberg.s3tables.batch.max-bytes", String.valueOf(50 * 1024 * 1024));
+    assertThat(new IcebergSinkConfig(maxBytes).s3TablesBatchBytes()).isEqualTo(50 * 1024 * 1024);
+    maxBytes.put("iceberg.s3tables.buffer.max-bytes", String.valueOf(1024 * 1024));
+    assertThatThrownBy(() -> new IcebergSinkConfig(maxBytes))
+        .isInstanceOf(ConfigException.class)
+        .hasMessageContaining("buffer.max-bytes");
+    Map<String, String> rows = Maps.newHashMap(props);
+    rows.put("iceberg.s3tables.buffer.max-rows", "100");
+    assertThatThrownBy(() -> new IcebergSinkConfig(rows))
+        .isInstanceOf(ConfigException.class)
+        .hasMessageContaining("buffer.max-rows");
+    rows.put("iceberg.s3tables.put-rows.enabled", "false");
+    assertThat(new IcebergSinkConfig(rows).s3TablesWriteEnabled()).isFalse();
   }
 
   @Test

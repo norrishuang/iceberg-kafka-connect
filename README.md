@@ -52,12 +52,72 @@ and `s3tables:UpdateTableMetadataLocation`. SSE-KMS tables additionally require 
 policy allowing the PutRows service principal to use the key. See the AWS PutRows setup
 documentation for the applicable policy and regional availability.
 
-The maximum configurable batch is 50 MiB and 500,000 rows. A row larger than the
-configured byte limit fails the task; increase the limit up to 50 MiB where necessary.
-The connector sends each Connect `put` batch synchronously, and Connect may commit the
-source offsets only after all its PutRows requests have succeeded. A successful PutRows
-response means the service has durably accepted the rows, not that an Iceberg snapshot
-is already queryable. Use `GetChannel` and a query to monitor the subsequent table commit.
+### PutRows batching, concurrency and offset commits
+
+Rows are converted on the task thread and buffered per destination table across Connect `put`
+calls, so one request can contain rows of many Kafka polls. A table's batch is sent when it
+reaches `iceberg.s3tables.batch.max-rows` or `iceberg.s3tables.batch.max-bytes`, before a row
+would add a 1,001st distinct partition value (see below), when the table
+state it was encoded with changes (schema refresh or recreated table), or when its oldest row is
+older than `iceberg.s3tables.batch.linger-ms`; a background timer sends lingering batches even
+when no more records arrive. Up to `iceberg.s3tables.max-in-flight-requests` requests run
+concurrently per task, so rows of one table can be accepted out of order.
+
+| Property | Default | Description |
+|----------|---------|-------------|
+| iceberg.s3tables.batch.max-bytes | 4194304 | Uncompressed payload bytes per request, at most 50 MiB |
+| iceberg.s3tables.batch.max-rows | 5000 | Rows per request; values above 100,000 are capped at 100,000 |
+| iceberg.s3tables.batch.linger-ms | 1000 | Approximate age after which a timer sends a partial batch; not a latency guarantee. 0 sends at the end of each `put` |
+| iceberg.s3tables.max-in-flight-requests | 4 | Concurrent PutRows requests per task (1-32) |
+| iceberg.s3tables.buffer.max-bytes | 67108864 | Payload bytes buffered, queued or in flight per task, across all tables |
+| iceberg.s3tables.buffer.max-rows | 200000 | Rows buffered, queued or in flight per task, across all tables |
+| iceberg.s3tables.request.timeout-ms | 60000 | Deadline of one request including retries; an expired request fails the task |
+| iceberg.s3tables.flush.timeout-ms | 30000 | How long an offset commit waits for outstanding requests |
+
+The buffer limits must be at least the batch limits. When they are reached, `put` blocks until
+a request completes (backpressure). They count encoded payload bytes; the JVM heap used is
+higher, about twice the payload of a batch while it is sealed and sent, plus the records of the
+current `put` call. A row larger than `iceberg.s3tables.batch.max-bytes` fails the task with a
+`DataException` naming its topic, partition and offset; the check runs while the row is being
+serialized, so the serialization buffer never grows beyond that limit, and a buffer that grew
+beyond 64 KiB is released after each row. Increase the limit up to 50 MiB where necessary.
+
+**Partition values per request.** The S3 Tables quotas allow at most 1,000 distinct partition
+values in one PutRows request; a request above that is rejected as a whole, even if every row is
+valid. The connector computes each row's partition from the converted Iceberg record with the
+table's partition spec, using the same Iceberg transforms (identity, bucket, truncate, year,
+month, day, hour, nested source fields and null values) as the regular writer. It tracks the
+distinct values of each open batch and sends the batch before a row would add a 1,001st value.
+Rows of values already in the batch keep filling it up to the row and byte limits, so a request
+of an unpartitioned table, or of a daily partitioned table whose rows span a few days, can still
+contain `iceberg.s3tables.batch.max-rows` rows. Rows spread over many partitions (for example
+backfilling years of data into a daily table, or a fine `bucket` combined with `hour`) produce
+more, smaller requests. This limit is not configurable. A row whose partition value cannot be
+computed fails the task rather than being sent unchecked.
+
+The public S3 Tables quota page lists 100,000 rows per PutRows request, while the AWS API model
+accepts 500,000. The connector never sends more than 100,000 rows in one request; larger
+configured values remain valid and are capped, with a warning at startup. The 50 MiB limit is
+the decoded, uncompressed payload.
+
+Offsets are committed through the Kafka Connect consumer group. At each offset commit the task
+sends all buffered rows and waits until every request is accepted; only then does it return the
+offsets of all records it received, for every partition and table. If that does not finish within
+`iceberg.s3tables.flush.timeout-ms`, no offsets are committed in that cycle. A request that
+fails, returns an unexpected accepted row count, or exceeds its deadline (an ambiguous outcome)
+fails the task permanently: queued rows are dropped, no further requests are sent, and `put`,
+the offset commit and close throw. Closing partitions during a rebalance, and stopping the task,
+first drains the buffered rows; if that fails, the task refuses to open new partitions or commit
+offsets. Kafka Connect does not necessarily restart a failed task; after the task is restarted by
+the operator or by automation, it resumes from the last committed offsets and replays the records. Throttling and server errors are retried by the AWS SDK and conflicts (HTTP 409) by
+the connector before a request counts as failed. A successful PutRows response means the
+service has durably accepted the rows, not that an Iceberg snapshot is already queryable. Use
+`GetChannel` and a query to monitor the subsequent table commit.
+
+Each request is logged at DEBUG with the table name, row count, payload size and latency; failures
+are logged with the same fields and the error type. A summary of request, row, byte, latency,
+concurrency and backpressure counters is logged every minute while requests are sent and when the
+task closes. Record contents are never logged.
 
 **Automatic selection changes delivery to at least once.** Retrying an ambiguous request, restarting before offset
 commit, or failing partway through a multi-table batch can duplicate accepted rows.
@@ -73,10 +133,40 @@ PutRows only appends. Existing schemas must match the input; automatic table cre
 is supported, but automatic schema evolution uses the regular writer. JSON map keys
 must be primitive Iceberg types; tombstones are ignored
 as in the regular writer. An absent dynamic destination fails the batch rather than
-silently dropping the record. Schema changes need to be coordinated with the service's
-buffered rows, as described in the AWS PutRows documentation. The existing record
-converter ignores source fields absent from the table schema when schema evolution is
-disabled; review the table schema before starting the connector.
+silently dropping the record. The existing record converter ignores source fields absent from
+the table schema when schema evolution is disabled; review the table schema before starting the
+connector.
+
+**Schema and partition spec changes are not seen immediately.** Each task caches a table's
+schema, partition spec, ARN and record converter for 60 seconds. The first row routed to a table after its entry is 60 seconds old
+reloads the table from the catalog (the ARN is looked up again only if the table UUID changed).
+A failure while routing or encoding a row for a table also drops its entry, as does a task
+restart, since the cache lives in the task. The interval is fixed and not configurable. Until
+the entry is reloaded, rows are encoded with the cached schema: source fields missing from it
+are dropped, so values of new columns are written as absent (null), and partition values are
+computed with the cached spec. Rows that were already encoded and buffered are sent as they were
+encoded. A reloaded entry starts new batches: a batch never mixes rows encoded with different
+schemas or partition specs, and the partition values of earlier batches do not count towards
+the 1,000 values of a new one. Schema changes also need to be coordinated with the rows the service has
+already accepted and buffered, as described in the AWS PutRows documentation. Apply every schema
+change (backward compatible or not, for example adding, dropping, renaming or retyping columns)
+and every partition spec change in this order:
+
+1. Stop the connector, and any other PutRows writers of the table, so that no new rows are sent.
+2. Wait until the rows the service already accepted are committed to the table. The buffered row
+   count reported by `GetChannel` is approximate and weakly consistent, so a count of zero alone
+   does not prove that all accepted rows are committed; confirm with the table's snapshots or a
+   query that the expected rows are present.
+3. Apply the schema or partition spec change to the table.
+4. Start the connector. Its new tasks load the current schema and partition spec from the catalog.
+
+Prefer backward compatible changes, for example adding only optional columns. Stop the connector
+rather than pausing it: pausing and resuming keeps the tasks and their cache, so resumed tasks can
+keep encoding rows with the previous schema and grouping them by the previous partition spec for
+about 60 seconds plus `iceberg.s3tables.batch.linger-ms`. A change applied while the connector
+runs has the same delay and does not follow the AWS sequence above. A finer partition spec (for
+example `day` to `hour`) can raise the number of distinct partition values per request once the
+tasks use it.
 
 # Installation
 The Apache Iceberg Sink Connector is under active development, with early access builds available under

@@ -165,14 +165,32 @@ class DistributionClasspathTest {
   public void testS3TablesClientWithWorkerContextClassLoader() throws Exception {
     URL[] urls = libJars.stream().map(DistributionClasspathTest::toUrl).toArray(URL[]::new);
     URL workerBundle = new File(System.getProperty("iceberg.connect.worker.aws.bundle")).toURI().toURL();
+    // The Connect worker, not the plugin zip, provides the Kafka Connect API used by the pipeline.
+    URL connectApi =
+        org.apache.kafka.connect.errors.ConnectException.class
+            .getProtectionDomain().getCodeSource().getLocation();
+    URL kafkaClients =
+        org.apache.kafka.common.KafkaException.class
+            .getProtectionDomain().getCodeSource().getLocation();
     HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
-    AtomicReference<String> received = new AtomicReference<>();
-    AtomicReference<Boolean> checksum = new AtomicReference<>(false);
+    List<String> received = new java.util.concurrent.CopyOnWriteArrayList<>();
+    List<Boolean> checksum = new java.util.concurrent.CopyOnWriteArrayList<>();
+    java.util.concurrent.atomic.AtomicInteger requests =
+        new java.util.concurrent.atomic.AtomicInteger();
+    AtomicReference<String> requestLine = new AtomicReference<>();
     server.createContext(
         "/",
         exchange -> {
-          received.set(new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8));
-          checksum.set(
+          requests.incrementAndGet();
+          // record only the request line and header names; never header values (Authorization)
+          requestLine.set(
+              exchange.getRequestMethod()
+                  + " "
+                  + exchange.getRequestURI()
+                  + " headers="
+                  + new java.util.TreeSet<>(exchange.getRequestHeaders().keySet()));
+          received.add(new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8));
+          checksum.add(
               exchange.getRequestHeaders().keySet().stream()
                   .anyMatch(key -> key.toLowerCase(java.util.Locale.ROOT).startsWith("x-amz-checksum-")));
           byte[] response = "{\"acceptedRows\":1}".getBytes(StandardCharsets.UTF_8);
@@ -183,17 +201,26 @@ class DistributionClasspathTest {
           }
         });
     server.start();
-    String[] properties = {"aws.endpointUrl.s3tables", "aws.accessKeyId", "aws.secretAccessKey"};
+    // The SDK reads the service-specific override from "aws.endpointUrlS3Tables" (env
+    // AWS_ENDPOINT_URL_S3TABLES); "aws.endpointUrl.s3tables" is ignored and would send the probe
+    // to the real regional endpoint. Clear a session token so only synthetic keys are used.
+    String[] properties = {
+      "aws.endpointUrlS3Tables", "aws.accessKeyId", "aws.secretAccessKey", "aws.sessionToken"
+    };
     String[] oldValues = new String[properties.length];
     for (int i = 0; i < properties.length; i++) {
       oldValues[i] = System.getProperty(properties[i]);
     }
-    System.setProperty(properties[0], "http://127.0.0.1:" + server.getAddress().getPort());
+    String endpoint = "http://127.0.0.1:" + server.getAddress().getPort();
+    System.setProperty(properties[0], endpoint);
     System.setProperty(properties[1], "test-access-key");
     System.setProperty(properties[2], "test-secret-key");
+    System.clearProperty(properties[3]);
     try (URLClassLoader workerLoader =
             new URLClassLoader(
-                "worker", new URL[] {workerBundle}, ClassLoader.getPlatformClassLoader());
+                "worker",
+                new URL[] {workerBundle, connectApi, kafkaClients},
+                ClassLoader.getPlatformClassLoader());
         URLClassLoader pluginLoader =
             new URLClassLoader("plugin", urls, workerLoader) {
               @Override
@@ -225,14 +252,32 @@ class DistributionClasspathTest {
       ClassLoader previous = Thread.currentThread().getContextClassLoader();
       Thread.currentThread().setContextClassLoader(workerLoader);
       try {
-        assertThatThrownBy(() -> probeClass.getMethod("defaultClient").invoke(null))
-            .isInstanceOf(InvocationTargetException.class)
-            .hasCauseInstanceOf(java.util.ServiceConfigurationError.class);
-        @SuppressWarnings("unchecked")
-        Callable<String> probe = (Callable<String>) probeClass.getConstructor().newInstance();
-        assertThat(probe.call()).isEqualTo("1");
-        assertThat(received.get()).isEqualTo("{\"id\":1}\n");
-        assertThat(checksum.get()).isTrue();
+        // Throwables from here may be defined by pluginLoader; render them before it closes so
+        // a failure cannot be masked (Gradle renders failures after the loader is closed).
+        try {
+          assertThatThrownBy(() -> probeClass.getMethod("defaultClient").invoke(null))
+              .isInstanceOf(InvocationTargetException.class)
+              .hasCauseInstanceOf(java.util.ServiceConfigurationError.class);
+          @SuppressWarnings("unchecked")
+          Callable<String> probe =
+              (Callable<String>)
+                  probeClass.getConstructor(String.class).newInstance(endpoint);
+          // direct SDK request, then one request sent by the S3TablesPipeline executor thread
+          assertThat(probe.call())
+              .isEqualTo(
+                  "1 flushed=true requests=1 failed=0 acceptedRows=1 acceptedBytes=9");
+          assertThat(requests.get()).as("PutRows requests received by local stub").isEqualTo(2);
+          assertThat(received).containsExactly("{\"id\":1}\n", "{\"id\":2}\n");
+          assertThat(checksum).containsExactly(true, true);
+        } catch (Throwable t) {
+          throw new AssertionError(
+              "S3Tables worker classloader probe failed; local stub received "
+                  + requests.get()
+                  + " request(s)"
+                  + (requestLine.get() == null ? "" : " (last: " + requestLine.get() + ")")
+                  + "\n"
+                  + describe(t));
+        }
       } finally {
         Thread.currentThread().setContextClassLoader(previous);
       }
@@ -298,6 +343,55 @@ class DistributionClasspathTest {
     }
     try (Stream<Path> files = Files.list(target)) {
       return files.sorted().collect(Collectors.toList());
+    }
+  }
+
+  /**
+   * Renders a throwable chain, including AWS status/error code/message read reflectively, while
+   * the loader that defined its classes is still open. The result holds no reference to them.
+   */
+  private static String describe(Throwable t) {
+    StringBuilder out = new StringBuilder();
+    java.util.Set<Throwable> seen =
+        java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>());
+    for (Throwable c = t; c != null && seen.add(c); c = c.getCause()) {
+      out.append(seen.size() == 1 ? "" : "Caused by: ").append(c.getClass().getName());
+      ClassLoader loader = c.getClass().getClassLoader();
+      out.append(" [loader=").append(loader == null ? "bootstrap" : loader.getName()).append(']');
+      out.append(": ").append(safeMessage(c)).append('\n');
+      Object status = invoke(c, "statusCode");
+      if (status != null) {
+        out.append("  AWS statusCode=").append(status);
+        Object details = invoke(c, "awsErrorDetails");
+        if (details != null) {
+          out.append(" errorCode=").append(invoke(details, "errorCode"));
+          out.append(" errorMessage=").append(invoke(details, "errorMessage"));
+          out.append(" serviceName=").append(invoke(details, "serviceName"));
+        }
+        out.append(" requestId=").append(invoke(c, "requestId")).append('\n');
+      }
+      for (StackTraceElement e : c.getStackTrace()) {
+        out.append("    at ").append(e).append('\n');
+      }
+    }
+    return out.toString();
+  }
+
+  private static String safeMessage(Throwable t) {
+    try {
+      return String.valueOf(t.getMessage());
+    } catch (Throwable e) {
+      return "<getMessage failed: " + e + ">";
+    }
+  }
+
+  private static Object invoke(Object target, String method) {
+    try {
+      java.lang.reflect.Method m = target.getClass().getMethod(method);
+      m.setAccessible(true);
+      return m.invoke(target);
+    } catch (Throwable e) {
+      return null;
     }
   }
 

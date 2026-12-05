@@ -73,6 +73,24 @@ public class IcebergSinkConfig extends AbstractConfig {
   private static final String S3TABLES_BUCKET_ARN_PROP = "iceberg.s3tables.table-bucket-arn";
   private static final String S3TABLES_BATCH_BYTES_PROP = "iceberg.s3tables.batch.max-bytes";
   private static final String S3TABLES_BATCH_ROWS_PROP = "iceberg.s3tables.batch.max-rows";
+  private static final String S3TABLES_LINGER_MS_PROP = "iceberg.s3tables.batch.linger-ms";
+  private static final String S3TABLES_MAX_IN_FLIGHT_PROP = "iceberg.s3tables.max-in-flight-requests";
+  private static final String S3TABLES_BUFFER_BYTES_PROP = "iceberg.s3tables.buffer.max-bytes";
+  private static final String S3TABLES_BUFFER_ROWS_PROP = "iceberg.s3tables.buffer.max-rows";
+  private static final String S3TABLES_REQUEST_TIMEOUT_MS_PROP =
+      "iceberg.s3tables.request.timeout-ms";
+  private static final String S3TABLES_FLUSH_TIMEOUT_MS_PROP = "iceberg.s3tables.flush.timeout-ms";
+  /**
+   * The public S3 Tables quota page documents 100,000 rows per PutRows request, while the AWS
+   * API model allows 500,000. Requests never exceed the conservative value; larger configured
+   * values are accepted for compatibility and capped.
+   */
+  public static final int S3TABLES_MAX_ROWS_PER_REQUEST = 100_000;
+  /**
+   * The S3 Tables quota of distinct partition values in one PutRows request. A request above it
+   * is rejected as a whole, so a batch is sealed before a row would add a further value.
+   */
+  public static final int S3TABLES_MAX_PARTITIONS_PER_REQUEST = 1_000;
   private static final String TABLES_PROP = "iceberg.tables";
   private static final String TABLES_DYNAMIC_PROP = "iceberg.tables.dynamic-enabled";
   private static final String TABLES_ROUTE_FIELD_PROP = "iceberg.tables.route-field";
@@ -124,6 +142,35 @@ public class IcebergSinkConfig extends AbstractConfig {
     return IcebergBuild.version() + "-kc-" + kcVersion;
   }
 
+  private static void defineS3TablesPipeline(ConfigDef configDef) {
+    configDef.define(
+        S3TABLES_LINGER_MS_PROP, Type.LONG, 1000L, ConfigDef.Range.between(0, 60_000),
+        Importance.LOW,
+        "Maximum time a partial PutRows batch is buffered across Connect put calls");
+    configDef.define(
+        S3TABLES_MAX_IN_FLIGHT_PROP, Type.INT, 4, ConfigDef.Range.between(1, 32),
+        Importance.LOW, "Maximum concurrent PutRows requests per task");
+    configDef.define(
+        S3TABLES_BUFFER_BYTES_PROP, Type.LONG, 64L * 1024 * 1024,
+        ConfigDef.Range.between(1, 1024L * 1024 * 1024), Importance.LOW,
+        "Maximum payload bytes buffered or in flight per task, across all tables; must be at "
+            + "least iceberg.s3tables.batch.max-bytes");
+    configDef.define(
+        S3TABLES_BUFFER_ROWS_PROP, Type.INT, 200_000, ConfigDef.Range.between(1, 10_000_000),
+        Importance.LOW,
+        "Maximum rows buffered or in flight per task, across all tables; must be at least the "
+            + "effective iceberg.s3tables.batch.max-rows");
+    configDef.define(
+        S3TABLES_REQUEST_TIMEOUT_MS_PROP, Type.LONG, 60_000L,
+        ConfigDef.Range.between(1000, 600_000), Importance.LOW,
+        "Deadline for one PutRows request including retries; an expired request fails the task");
+    configDef.define(
+        S3TABLES_FLUSH_TIMEOUT_MS_PROP, Type.LONG, 30_000L,
+        ConfigDef.Range.between(1, 600_000), Importance.LOW,
+        "Maximum time an offset commit waits for buffered PutRows requests; on expiry no "
+            + "offsets are committed in that cycle");
+  }
+
   private static ConfigDef newConfigDef() {
     ConfigDef configDef = new ConfigDef();
     configDef.define(
@@ -138,7 +185,9 @@ public class IcebergSinkConfig extends AbstractConfig {
         "Maximum uncompressed PutRows payload size in bytes");
     configDef.define(
         S3TABLES_BATCH_ROWS_PROP, Type.INT, 5000, ConfigDef.Range.between(1, 500000),
-        Importance.MEDIUM, "Maximum rows in one PutRows request");
+        Importance.MEDIUM,
+        "Maximum rows in one PutRows request; values above 100,000 are capped at 100,000");
+    defineS3TablesPipeline(configDef);
     configDef.define(
         TABLES_PROP,
         Type.LIST,
@@ -334,6 +383,20 @@ public class IcebergSinkConfig extends AbstractConfig {
       checkState(
           s3TablesBucketArn().split(":")[3].equals(s3TablesCatalogRegion()),
           "PutRows table bucket ARN region must match iceberg.catalog.uri");
+      checkState(
+          s3TablesBufferBytes() >= s3TablesBatchBytes(),
+          "iceberg.s3tables.buffer.max-bytes must be at least iceberg.s3tables.batch.max-bytes");
+      checkState(
+          s3TablesBufferRows() >= s3TablesBatchRows(),
+          "iceberg.s3tables.buffer.max-rows must be at least the effective "
+              + "iceberg.s3tables.batch.max-rows");
+      if (getInt(S3TABLES_BATCH_ROWS_PROP) > S3TABLES_MAX_ROWS_PER_REQUEST) {
+        LOG.warn(
+            "iceberg.s3tables.batch.max-rows={} exceeds the documented PutRows quota; "
+                + "requests are capped at {} rows",
+            getInt(S3TABLES_BATCH_ROWS_PROP),
+            S3TABLES_MAX_ROWS_PER_REQUEST);
+      }
       LOG.warn(
           "Selected S3 Tables PutRows for append writes: delivery is at least once, "
               + "and offsets use the Kafka Connect consumer group");
@@ -437,8 +500,33 @@ public class IcebergSinkConfig extends AbstractConfig {
     return getInt(S3TABLES_BATCH_BYTES_PROP);
   }
 
+  /** The configured rows per request, capped at {@link #S3TABLES_MAX_ROWS_PER_REQUEST}. */
   public int s3TablesBatchRows() {
-    return getInt(S3TABLES_BATCH_ROWS_PROP);
+    return Math.min(getInt(S3TABLES_BATCH_ROWS_PROP), S3TABLES_MAX_ROWS_PER_REQUEST);
+  }
+
+  public long s3TablesLingerMs() {
+    return getLong(S3TABLES_LINGER_MS_PROP);
+  }
+
+  public int s3TablesMaxInFlightRequests() {
+    return getInt(S3TABLES_MAX_IN_FLIGHT_PROP);
+  }
+
+  public long s3TablesBufferBytes() {
+    return getLong(S3TABLES_BUFFER_BYTES_PROP);
+  }
+
+  public int s3TablesBufferRows() {
+    return getInt(S3TABLES_BUFFER_ROWS_PROP);
+  }
+
+  public long s3TablesRequestTimeoutMs() {
+    return getLong(S3TABLES_REQUEST_TIMEOUT_MS_PROP);
+  }
+
+  public long s3TablesFlushTimeoutMs() {
+    return getLong(S3TABLES_FLUSH_TIMEOUT_MS_PROP);
   }
 
   public Map<String, String> hadoopProps() {
