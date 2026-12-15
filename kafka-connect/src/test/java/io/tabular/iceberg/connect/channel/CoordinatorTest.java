@@ -25,6 +25,7 @@ import io.tabular.iceberg.connect.fixtures.EventTestUtil;
 import java.time.Instant;
 import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
+import java.time.temporal.ChronoUnit;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -241,7 +242,7 @@ public class CoordinatorTest extends ChannelTestBase {
     Assertions.assertEquals(1, snapshots.size());
 
     Snapshot snapshot = snapshots.get(0);
-    Assertions.assertEquals(DataOperations.OVERWRITE, snapshot.operation());
+    Assertions.assertEquals(DataOperations.DELETE, snapshot.operation());
     Assertions.assertEquals(0, ImmutableList.copyOf(snapshot.addedDataFiles(table.io())).size());
     Assertions.assertEquals(1, ImmutableList.copyOf(snapshot.addedDeleteFiles(table.io())).size());
   }
@@ -415,7 +416,7 @@ public class CoordinatorTest extends ChannelTestBase {
     assertThat(commitTablePayload.commitId()).isEqualTo(commitId);
     assertThat(commitTablePayload.tableReference().identifier().toString())
         .isEqualTo(TABLE_IDENTIFIER.toString());
-    assertThat(commitTablePayload.validThroughTs()).isEqualTo(ts);
+    assertThat(commitTablePayload.validThroughTs()).isEqualTo(ts.truncatedTo(ChronoUnit.MICROS));
   }
 
   private void assertCommitComplete(int idx, UUID commitId, OffsetDateTime ts) {
@@ -424,7 +425,7 @@ public class CoordinatorTest extends ChannelTestBase {
     assertThat(commitComplete.type()).isEqualTo(PayloadType.COMMIT_COMPLETE);
     CommitComplete commitCompletePayload = (CommitComplete) commitComplete.payload();
     assertThat(commitCompletePayload.commitId()).isEqualTo(commitId);
-    assertThat(commitCompletePayload.validThroughTs()).isEqualTo(ts);
+    assertThat(commitCompletePayload.validThroughTs()).isEqualTo(ts.truncatedTo(ChronoUnit.MICROS));
   }
 
   private UUID coordinatorTest(

@@ -41,6 +41,7 @@ import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Collectors;
 import org.apache.iceberg.DataFile;
 import org.apache.iceberg.DataFiles;
@@ -86,6 +87,7 @@ import org.apache.iceberg.relocated.com.google.common.collect.ImmutableMap;
 import org.apache.iceberg.relocated.com.google.common.collect.Iterables;
 import org.apache.iceberg.relocated.com.google.common.collect.Lists;
 import org.apache.iceberg.relocated.com.google.common.collect.Maps;
+import org.apache.iceberg.rest.RESTCatalog;
 import org.apache.iceberg.types.Types;
 import org.apache.iceberg.util.Pair;
 import org.apache.kafka.clients.consumer.ConsumerRecord;
@@ -612,6 +614,321 @@ public class CopyOnWriteCommitTest extends ChannelTestBase {
   // conflicts, retries and idempotence
 
   @Test
+  public void testMergeOnReadRetryOrdersBufferedUpdates() {
+    mode = RowMutationMode.MERGE_ON_READ;
+    when(config.upsertModeEnabled()).thenReturn(true);
+    Table table = createTable(2, PartitionSpec.unpartitioned());
+    commit(write(row("I", 1, "state0")));
+
+    Catalog failingOnce = spy(catalog);
+    doAnswer(
+            invocation -> {
+              throw new RuntimeException("simulated catalog failure");
+            })
+        .doCallRealMethod()
+        .when(failingOnce)
+        .loadTable(ROW_TABLE);
+    coordinatorCatalog = failingOnce;
+    coordinator = null;
+
+    UUID failed = commit(write(row("U", 1, "state1")));
+    assertThat(commitCompleteSent(failed)).isFalse();
+    assertRows("1|state0|p1");
+
+    UUID retried = commit(write(row("U", 1, "state2")));
+    assertThat(commitCompleteSent(retried)).isTrue();
+    assertRows("1|state2|p1");
+    table.refresh();
+    Snapshot latest = table.currentSnapshot();
+    assertThat(rowStrings(table, latest.parentId())).containsExactly("1|state1|p1");
+    assertThat(latest.summary().get(OFFSETS_SNAPSHOT_PROP)).isNotNull();
+    assertThat(table.snapshot(latest.parentId()).summary().get(OFFSETS_SNAPSHOT_PROP)).isNull();
+
+    commit(write(row("U", 1, "state3")));
+    assertRows("1|state3|p1");
+  }
+
+  @Test
+  public void testMergeOnReadOrdersSchemaEvolutionResultsInSameCommit() {
+    mode = RowMutationMode.MERGE_ON_READ;
+    when(config.evolveSchemaEnabled()).thenReturn(true);
+    createTable(2, PartitionSpec.unpartitioned());
+
+    Map<String, Object> evolved = row("I", 2, "other");
+    evolved.put("extra", "x");
+    List<WriterResult> results = write(row("I", 1, "state0"), evolved, row("U", 1, "state1"));
+    assertThat(results).hasSize(2);
+    commit(results);
+    assertRows("1|state1|p1", "2|other|p1");
+  }
+
+  @ParameterizedTest
+  @ValueSource(ints = {2, 3})
+  public void testMergeOnReadOrderedUpdateThenDelete(int formatVersion) {
+    mode = RowMutationMode.MERGE_ON_READ;
+    createTable(formatVersion, PartitionSpec.unpartitioned());
+    commit(write(row("I", 1, "state0")));
+
+    List<WriterResult> results = Lists.newArrayList(write(row("U", 1, "state1")));
+    results.addAll(write(row("D", 1, null)));
+    commit(results);
+    assertRows();
+  }
+
+  @Test
+  public void testMergeOnReadRejectsUnorderedSendersInRecovery() {
+    mode = RowMutationMode.MERGE_ON_READ;
+    Table table = createTable(2, PartitionSpec.unpartitioned());
+    commit(write(row("I", 1, "state0")));
+    table.refresh();
+    long snapshotId = table.currentSnapshot().snapshotId();
+
+    List<WriterResult> first = write(row("U", 1, "state1"));
+    List<WriterResult> second = write(row("U", 1, "state2"));
+    List<WriterResult> third = write(row("U", 1, "state3"));
+    UUID commitId =
+        commitFromSenders(
+            ImmutableList.of(
+                Pair.of("worker-a", Iterables.getOnlyElement(first)),
+                Pair.of("worker-a", Iterables.getOnlyElement(second)),
+                Pair.of("worker-b", Iterables.getOnlyElement(third))));
+    assertThat(commitCompleteSent(commitId)).isFalse();
+    table.refresh();
+    assertThat(table.currentSnapshot().snapshotId()).isEqualTo(snapshotId);
+    assertRows("1|state0|p1");
+  }
+
+  @Test
+  public void testMergeOnReadRejectsSameKeyAfterSenderChanges() {
+    mode = RowMutationMode.MERGE_ON_READ;
+    Table table = createTable(2, PartitionSpec.unpartitioned());
+    commit(write(row("I", 1, "state0")));
+    table.refresh();
+    long snapshotId = table.currentSnapshot().snapshotId();
+
+    Catalog failingOnce = spy(catalog);
+    doAnswer(
+            invocation -> {
+              throw new RuntimeException("simulated catalog failure");
+            })
+        .doCallRealMethod()
+        .when(failingOnce)
+        .loadTable(ROW_TABLE);
+    coordinatorCatalog = failingOnce;
+    coordinator = null;
+    WriterResult beforeRestart = Iterables.getOnlyElement(write(row("U", 1, "state1")));
+    commitFromSenders(
+        ImmutableList.of(Pair.of("worker-before-restart", beforeRestart)));
+    WriterResult afterRestart = Iterables.getOnlyElement(write(row("U", 1, "state2")));
+    UUID retry =
+        commitFromSenders(ImmutableList.of(Pair.of("worker-after-restart", afterRestart)));
+    assertThat(commitCompleteSent(retry)).isFalse();
+    table.refresh();
+    assertThat(table.currentSnapshot().snapshotId()).isEqualTo(snapshotId);
+    assertRows("1|state0|p1");
+  }
+
+  @Test
+  public void testMergeOnReadOrdersDisjointSendersInRecovery() {
+    mode = RowMutationMode.MERGE_ON_READ;
+    createTable(2, PartitionSpec.unpartitioned());
+    commit(write(row("I", 1, "a"), row("I", 2, "b")));
+
+    List<WriterResult> first = write(row("U", 1, "a1"));
+    List<WriterResult> second = write(row("U", 1, "a2"));
+    List<WriterResult> third = write(row("U", 2, "b1"));
+    UUID commitId =
+        commitFromSenders(
+            ImmutableList.of(
+                Pair.of("worker-a", Iterables.getOnlyElement(first)),
+                Pair.of("worker-b", Iterables.getOnlyElement(third)),
+                Pair.of("worker-a", Iterables.getOnlyElement(second))));
+    assertThat(commitCompleteSent(commitId)).isTrue();
+    assertRows("1|a2|p1", "2|b1|p1");
+  }
+
+  @Test
+  public void testMergeOnReadNormalMultiWorkerCommitUsesOneSnapshot() {
+    mode = RowMutationMode.MERGE_ON_READ;
+    Table table = createTable(2, PartitionSpec.unpartitioned());
+    commit(write(row("I", 1, "a"), row("I", 2, "b")));
+    table.refresh();
+    long baseSnapshot = table.currentSnapshot().snapshotId();
+
+    List<WriterResult> first = write(row("U", 1, "a1"));
+    List<WriterResult> second = write(row("U", 2, "b1"));
+    UUID commitId =
+        commitFromSenders(
+            ImmutableList.of(
+                Pair.of("worker-a", Iterables.getOnlyElement(first)),
+                Pair.of("worker-b", Iterables.getOnlyElement(second))));
+    assertThat(commitCompleteSent(commitId)).isTrue();
+    assertRows("1|a1|p1", "2|b1|p1");
+    table.refresh();
+    assertThat(table.currentSnapshot().parentId()).isEqualTo(baseSnapshot);
+  }
+
+  @Test
+  public void testMergeOnReadDeduplicatesRepeatedFilesBeforeOrdering() {
+    mode = RowMutationMode.MERGE_ON_READ;
+    createTable(2, PartitionSpec.unpartitioned());
+    commit(write(row("I", 1, "state0")));
+
+    List<WriterResult> first = write(row("U", 1, "state1"));
+    List<WriterResult> results = Lists.newArrayList(first);
+    results.addAll(first);
+    results.addAll(write(row("U", 1, "state2")));
+    commit(results);
+    assertRows("1|state2|p1");
+  }
+
+  @Test
+  public void testMergeOnReadOrderedDeleteThenInsert() {
+    mode = RowMutationMode.MERGE_ON_READ;
+    createTable(2, PartitionSpec.unpartitioned());
+    commit(write(row("I", 1, "state0")));
+    List<WriterResult> results = Lists.newArrayList(write(row("D", 1, null)));
+    results.addAll(write(row("I", 1, "state1")));
+    commit(results);
+    assertRows("1|state1|p1");
+  }
+
+  @Test
+  public void testMergeOnReadOrderedTransactionFailureIsAtomicAndRetried() {
+    mode = RowMutationMode.MERGE_ON_READ;
+    Table table = createTable(2, PartitionSpec.unpartitioned());
+    commit(write(row("I", 1, "state0")));
+    table.refresh();
+    long snapshotId = table.currentSnapshot().snapshotId();
+
+    AtomicInteger transactionAttempts = new AtomicInteger();
+    Table failingTable = spy(catalog.loadTable(ROW_TABLE));
+    doAnswer(
+            invocation -> {
+              org.apache.iceberg.Transaction transaction =
+                  (org.apache.iceberg.Transaction) invocation.callRealMethod();
+              return failTransactionAtCommit(transaction, transactionAttempts, false);
+            })
+        .when(failingTable)
+        .newTransaction();
+    Catalog failingOnce = spy(catalog);
+    doReturn(failingTable).doCallRealMethod().when(failingOnce).loadTable(ROW_TABLE);
+    coordinatorCatalog = failingOnce;
+    coordinator = null;
+
+    List<WriterResult> results = Lists.newArrayList(write(row("U", 1, "state1")));
+    results.addAll(write(row("U", 1, "state2")));
+    UUID failed = commit(results);
+    assertThat(commitCompleteSent(failed)).isFalse();
+    assertThat(transactionAttempts).hasValue(1);
+    table.refresh();
+    assertThat(table.currentSnapshot().snapshotId()).isEqualTo(snapshotId);
+    assertRows("1|state0|p1");
+
+    UUID retried = commit(ImmutableList.of());
+    assertThat(commitCompleteSent(retried)).isTrue();
+    assertRows("1|state2|p1");
+  }
+
+  @Test
+  public void testMergeOnReadOrderedTransactionUnknownStateIsNotAppliedTwice() {
+    mode = RowMutationMode.MERGE_ON_READ;
+    Table table = createTable(2, PartitionSpec.unpartitioned());
+    commit(write(row("I", 1, "state0")));
+
+    AtomicInteger transactionAttempts = new AtomicInteger();
+    Table uncertain = spy(catalog.loadTable(ROW_TABLE));
+    doAnswer(
+            invocation -> {
+              org.apache.iceberg.Transaction transaction =
+                  (org.apache.iceberg.Transaction) invocation.callRealMethod();
+              return failTransactionAtCommit(transaction, transactionAttempts, true);
+            })
+        .when(uncertain)
+        .newTransaction();
+    Catalog uncertainOnce = spy(catalog);
+    doReturn(uncertain).doCallRealMethod().when(uncertainOnce).loadTable(ROW_TABLE);
+    coordinatorCatalog = uncertainOnce;
+    coordinator = null;
+
+    List<WriterResult> results = Lists.newArrayList(write(row("U", 1, "state1")));
+    results.addAll(write(row("U", 1, "state2")));
+    UUID unknown = commit(results);
+    assertThat(commitCompleteSent(unknown)).isFalse();
+    assertThat(transactionAttempts).hasValue(1);
+    assertRows("1|state2|p1");
+    table.refresh();
+    long committedSnapshot = table.currentSnapshot().snapshotId();
+
+    UUID next = commit(write(row("U", 1, "state3")));
+    assertThat(commitCompleteSent(next)).isTrue();
+    assertRows("1|state3|p1");
+    table.refresh();
+    assertThat(table.currentSnapshot().parentId()).isEqualTo(committedSnapshot);
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  public void testMergeOnReadOrderedTransactionTargetsBranch(boolean branchAlreadyExists) {
+    mode = RowMutationMode.MERGE_ON_READ;
+    Table table = createTable(2, PartitionSpec.unpartitioned());
+    commit(write(row("I", 1, "state0")));
+    table.refresh();
+    long mainSnapshot = table.currentSnapshot().snapshotId();
+    if (branchAlreadyExists) {
+      table.manageSnapshots().createBranch("audit", mainSnapshot).commit();
+    }
+    branch = "audit";
+
+    List<WriterResult> results = Lists.newArrayList(write(row("U", 1, "state1")));
+    results.addAll(write(row("U", 1, "state2")));
+    commit(results);
+    assertRows("1|state2|p1");
+    table.refresh();
+    assertThat(table.currentSnapshot().snapshotId()).isEqualTo(mainSnapshot);
+    assertThat(rowStrings(table, mainSnapshot)).containsExactly("1|state0|p1");
+  }
+
+  @Test
+  public void testMergeOnReadOrderedTransactionAgainstRestCatalog() throws Exception {
+    String uri = System.getenv("ICEBERG_TEST_REST_URI");
+    Assumptions.assumeTrue(uri != null && !uri.isEmpty());
+    mode = RowMutationMode.MERGE_ON_READ;
+    try (RESTCatalog rest = new RESTCatalog()) {
+      rest.initialize("rest-test", ImmutableMap.of("uri", uri));
+      rest.createNamespace(NAMESPACE, ImmutableMap.of());
+      try {
+        rest.createTable(
+            ROW_TABLE,
+            ROW_SCHEMA,
+            PartitionSpec.unpartitioned(),
+            ImmutableMap.of(TableProperties.FORMAT_VERSION, "2"));
+        coordinatorCatalog = rest;
+        coordinator = null;
+        commit(writeTo(rest.loadTable(ROW_TABLE), row("I", 1, "state0")));
+
+        List<WriterResult> results =
+            Lists.newArrayList(writeTo(rest.loadTable(ROW_TABLE), row("U", 1, "state1")));
+        results.addAll(writeTo(rest.loadTable(ROW_TABLE), row("U", 1, "state2")));
+        UUID commitId = commit(results);
+        assertThat(commitCompleteSent(commitId)).isTrue();
+        Table result = rest.loadTable(ROW_TABLE);
+        Snapshot snapshot = result.currentSnapshot();
+        assertThat(rowStrings(result, snapshot.snapshotId())).containsExactly("1|state2|p1");
+        assertThat(rowStrings(result, snapshot.parentId())).containsExactly("1|state1|p1");
+        assertThat(snapshot.summary().get(OFFSETS_SNAPSHOT_PROP)).isNotNull();
+      } finally {
+        if (coordinator != null) {
+          coordinator.close();
+          coordinator = null;
+        }
+        rest.dropTable(ROW_TABLE);
+        rest.dropNamespace(NAMESPACE);
+      }
+    }
+  }
+
+  @Test
   public void testCoordinatorRetriesAfterConflict() {
     mode = RowMutationMode.COPY_ON_WRITE;
     Table table = createTable(2, PartitionSpec.unpartitioned());
@@ -901,7 +1218,11 @@ public class CopyOnWriteCommitTest extends ChannelTestBase {
 
   @SafeVarargs
   private final List<WriterResult> write(Map<String, Object>... rows) {
-    Table table = catalog.loadTable(ROW_TABLE);
+    return writeTo(catalog.loadTable(ROW_TABLE), rows);
+  }
+
+  @SafeVarargs
+  private final List<WriterResult> writeTo(Table table, Map<String, Object>... rows) {
     IcebergWriter writer = new IcebergWriter(table, ROW_TABLE_NAME, config);
     for (Map<String, Object> row : rows) {
       writer.write(
@@ -957,6 +1278,31 @@ public class CopyOnWriteCommitTest extends ChannelTestBase {
         .when(spyTable)
         .newOverwrite();
     return spyTable;
+  }
+
+  private static org.apache.iceberg.Transaction failTransactionAtCommit(
+      org.apache.iceberg.Transaction transaction,
+      AtomicInteger attempts,
+      boolean succeedBeforeReportingUnknown) {
+    return (org.apache.iceberg.Transaction)
+        java.lang.reflect.Proxy.newProxyInstance(
+            org.apache.iceberg.Transaction.class.getClassLoader(),
+            new Class<?>[] {org.apache.iceberg.Transaction.class},
+            (proxy, method, args) -> {
+              if (method.getName().equals("commitTransaction")) {
+                attempts.incrementAndGet();
+                if (succeedBeforeReportingUnknown) {
+                  transaction.commitTransaction();
+                  throw new CommitStateUnknownException(new RuntimeException("timeout"));
+                }
+                throw new RuntimeException("simulated transaction failure");
+              }
+              try {
+                return method.invoke(transaction, args);
+              } catch (java.lang.reflect.InvocationTargetException e) {
+                throw e.getCause();
+              }
+            });
   }
 
   private CopyOnWriteCommit cowCommit(Table table) {

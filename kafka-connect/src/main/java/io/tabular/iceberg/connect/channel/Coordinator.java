@@ -33,6 +33,7 @@ import java.util.Collection;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.stream.Collectors;
 import org.apache.iceberg.AppendFiles;
@@ -46,6 +47,7 @@ import org.apache.iceberg.catalog.Catalog;
 import org.apache.iceberg.catalog.TableIdentifier;
 import org.apache.iceberg.connect.events.CommitComplete;
 import org.apache.iceberg.connect.events.CommitToTable;
+import org.apache.iceberg.connect.events.DataWritten;
 import org.apache.iceberg.connect.events.Event;
 import org.apache.iceberg.connect.events.StartCommit;
 import org.apache.iceberg.connect.events.TableReference;
@@ -53,6 +55,7 @@ import org.apache.iceberg.exceptions.NoSuchTableException;
 import org.apache.iceberg.relocated.com.google.common.collect.ImmutableMap;
 import org.apache.iceberg.relocated.com.google.common.collect.Lists;
 import org.apache.iceberg.relocated.com.google.common.collect.Maps;
+import org.apache.iceberg.relocated.com.google.common.collect.Sets;
 import org.apache.iceberg.util.Tasks;
 import org.apache.iceberg.util.ThreadPools;
 import org.apache.kafka.clients.admin.MemberDescription;
@@ -262,16 +265,17 @@ public class Coordinator extends Channel implements AutoCloseable {
                 Utilities.writerProperties(table, config))
             .commit(CopyOnWriteCommit.batches(filteredEnvelopeList), snapshotProps);
       } else {
-        RowDelta deltaOp = table.newRowDelta();
-        branch.ifPresent(deltaOp::toBranch);
-        deltaOp.set(snapshotOffsetsProp, offsetsJson);
-        deltaOp.set(COMMIT_ID_SNAPSHOT_PROP, commitState.currentCommitId().toString());
-        if (vtts != null) {
-          deltaOp.set(VTTS_SNAPSHOT_PROP, Long.toString(vtts.toInstant().toEpochMilli()));
+        List<CopyOnWriteCommit.Batch> batches = CopyOnWriteCommit.batches(filteredEnvelopeList);
+        if (needsOrderedRowDeltas(filteredEnvelopeList, batches)) {
+          commitOrderedRowDeltas(table, tableIdentifier, branch, batches, offsetsJson, vtts);
+        } else {
+          RowDelta deltaOp = table.newRowDelta();
+          branch.ifPresent(deltaOp::toBranch);
+          setSnapshotProperties(deltaOp, offsetsJson, vtts);
+          dataFiles.forEach(deltaOp::addRows);
+          deleteFiles.forEach(deltaOp::addDeletes);
+          deltaOp.commit();
         }
-        dataFiles.forEach(deltaOp::addRows);
-        deleteFiles.forEach(deltaOp::addDeletes);
-        deltaOp.commit();
       }
 
       Long snapshotId = latestSnapshot(table, branch.orElse(null)).snapshotId();
@@ -291,6 +295,74 @@ public class Coordinator extends Channel implements AutoCloseable {
           snapshotId,
           commitState.currentCommitId(),
           vtts);
+    }
+  }
+
+  private boolean needsOrderedRowDeltas(
+      List<Envelope> envelopes, List<CopyOnWriteCommit.Batch> batches) {
+    if (batches.size() < 2) {
+      return false;
+    }
+
+    // Different commit IDs can be buffered together after a failure or partial commit.
+    if (envelopes.stream()
+            .map(envelope -> ((DataWritten) envelope.event().payload()).commitId())
+            .distinct()
+            .limit(2)
+            .count()
+        > 1) {
+      return true;
+    }
+
+    // A worker can also send multiple results for one commit, e.g. after schema evolution.
+    Set<String> senders = Sets.newHashSet();
+    return batches.stream().anyMatch(batch -> !senders.add(batch.sender()));
+  }
+
+  private void commitOrderedRowDeltas(
+      Table table,
+      TableIdentifier tableIdentifier,
+      Optional<String> branch,
+      List<CopyOnWriteCommit.Batch> batches,
+      String offsetsJson,
+      OffsetDateTime vtts) {
+    if (batches.stream().map(CopyOnWriteCommit.Batch::sender).distinct().limit(2).count() > 1) {
+      // Separate snapshots impose an order. Do not guess the order of the same key across workers.
+      new CopyOnWriteCommit(
+              table,
+              tableIdentifier.toString(),
+              branch.orElse(null),
+              Utilities.writerProperties(table, config))
+          .validateMergeOnReadOrder(batches);
+    }
+
+    Transaction transaction = table.newTransaction();
+    for (int i = 0; i < batches.size(); i++) {
+      CopyOnWriteCommit.Batch batch = batches.get(i);
+      RowDelta delta = transaction.newRowDelta();
+      branch.ifPresent(delta::toBranch);
+      batch.dataFiles().forEach(delta::addRows);
+      batch.equalityDeletes().forEach(delta::addDeletes);
+      batch.positionDeletes().forEach(delta::addDeletes);
+      delta.set(COMMIT_ID_SNAPSHOT_PROP, commitState.currentCommitId().toString());
+      if (i == batches.size() - 1) {
+        delta.set(snapshotOffsetsProp, offsetsJson);
+        if (vtts != null) {
+          delta.set(VTTS_SNAPSHOT_PROP, Long.toString(vtts.toInstant().toEpochMilli()));
+        }
+      }
+      delta.commit();
+    }
+    transaction.commitTransaction();
+    LOG.info(
+        "Committed {} ordered row deltas atomically to table {}", batches.size(), tableIdentifier);
+  }
+
+  private void setSnapshotProperties(RowDelta delta, String offsetsJson, OffsetDateTime vtts) {
+    delta.set(snapshotOffsetsProp, offsetsJson);
+    delta.set(COMMIT_ID_SNAPSHOT_PROP, commitState.currentCommitId().toString());
+    if (vtts != null) {
+      delta.set(VTTS_SNAPSHOT_PROP, Long.toString(vtts.toInstant().toEpochMilli()));
     }
   }
 

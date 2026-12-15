@@ -339,7 +339,7 @@ class CopyOnWriteCommit {
             .collect(Collectors.toList());
     allEqDeletes.forEach(this::validateEqualityFields);
     // read-only, must run before any data file is rewritten
-    validateChangeOrder(batches, allEqDeletes);
+    validateChangeOrder(batches, allEqDeletes, RowMutationMode.COPY_ON_WRITE, true);
 
     // a branch that does not exist yet is created from the current main snapshot on commit
     boolean branchExists = branch != null && table.refs().containsKey(branch);
@@ -522,16 +522,27 @@ class CopyOnWriteCommit {
   }
 
   /**
-   * Rejects the commit when the result depends on an order of changes that is not known:
-   *
-   * <ul>
-   *   <li>a key is changed by worker results of more than one sender,
-   *   <li>within one worker result, a key has an equality delete in one partition and a remaining
-   *       row in another partition. The delete was written when the writer of its partition did
-   *       not hold a row of the key, so it can be older or newer than that row.
-   * </ul>
+   * When merge-on-read results need separate snapshots, reject overlapping keys from senders that
+   * have no known relative order. A single row delta did not impose an order between those senders.
    */
-  private void validateChangeOrder(List<Batch> batches, List<DeleteFile> eqDeletes) {
+  void validateMergeOnReadOrder(List<Batch> batches) {
+    List<DeleteFile> eqDeletes =
+        batches.stream()
+            .flatMap(batch -> batch.equalityDeletes().stream())
+            .collect(Collectors.toList());
+    eqDeletes.forEach(this::validateEqualityFields);
+    validateChangeOrder(batches, eqDeletes, RowMutationMode.MERGE_ON_READ, false);
+  }
+
+  /**
+   * Rejects keys changed by unordered senders. Copy-on-write also rejects a result whose equality
+   * delete and surviving row are held by different partition writers with unknown relative order.
+   */
+  private void validateChangeOrder(
+      List<Batch> batches,
+      List<DeleteFile> eqDeletes,
+      RowMutationMode mode,
+      boolean validateWithinBatchPartitions) {
     if (eqDeletes.isEmpty()) {
       return;
     }
@@ -542,7 +553,7 @@ class CopyOnWriteCommit {
             .collect(Collectors.toSet());
     if (fieldIdSets.size() != 1) {
       throw orderException(
-          "the equality delete files use different equality fields " + fieldIdSets, null);
+          mode, "the equality delete files use different equality fields " + fieldIdSets, null);
     }
     Schema keySchema = TypeUtil.select(schema, Sets.newHashSet(fieldIdSets.iterator().next()));
 
@@ -557,7 +568,7 @@ class CopyOnWriteCommit {
             positionDeletesFor(batch, file),
             keySchema,
             (key, deleted) -> {
-              claimKey(senderByKey, key, batch.sender());
+              claimKey(senderByKey, key, batch.sender(), mode);
               if (!deleted) {
                 liveWritersByKey.computeIfAbsent(key, () -> Sets.newHashSet()).add(writer);
               }
@@ -571,15 +582,16 @@ class CopyOnWriteCommit {
         WriterId writer = new WriterId(delete);
         for (StructLike key :
             deleteLoader.loadEqualityDeletes(ImmutableList.of(delete), keySchema)) {
-          claimKey(senderByKey, key, batch.sender());
+          claimKey(senderByKey, key, batch.sender(), mode);
           Set<WriterId> live = liveWritersByKey.get(key);
-          if (!keyTracking && live != null) {
+          if (validateWithinBatchPartitions && !keyTracking && live != null) {
             live.stream()
                 .filter(liveWriter -> !liveWriter.equals(writer))
                 .findFirst()
                 .ifPresent(
                     liveWriter -> {
                       throw orderException(
+                          mode,
                           String.format(
                               "a worker result has an equality delete in partition %s and a row "
                                   + "in partition %s for the same key, the order of these changes "
@@ -602,12 +614,14 @@ class CopyOnWriteCommit {
             .allMatch(f -> Utilities.isKeyTrackingFile(f.location()));
   }
 
-  private void claimKey(StructLikeMap<String> senderByKey, StructLike key, String sender) {
+  private void claimKey(
+      StructLikeMap<String> senderByKey, StructLike key, String sender, RowMutationMode mode) {
     String previous = senderByKey.get(key);
     if (previous == null) {
       senderByKey.put(key, sender);
     } else if (!previous.equals(sender)) {
       throw orderException(
+          mode,
           String.format(
               "the key is changed by worker results of different senders (%s and %s), which "
                   + "have no defined order. All changes of a key must come from the same source "
@@ -618,7 +632,7 @@ class CopyOnWriteCommit {
     }
   }
 
-  private ConnectException orderException(String reason, StructLike key) {
+  private ConnectException orderException(RowMutationMode mode, String reason, StructLike key) {
     String keyStr = "";
     if (key != null) {
       List<Object> values = Lists.newArrayList();
@@ -633,7 +647,7 @@ class CopyOnWriteCommit {
                 + "and no existing data file was rewritten. The pending worker results are kept, "
                 + "the commit will be retried and fail again until resolved manually, see the "
                 + "connector documentation on row mutation modes",
-            tableName, RowMutationMode.COPY_ON_WRITE.configValue(), reason, keyStr));
+            tableName, mode.configValue(), reason, keyStr));
   }
 
   private interface KeyConsumer {

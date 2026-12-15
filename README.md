@@ -214,9 +214,13 @@ The zip archive will be found under `./kafka-connect-runtime/build/distributions
 
 If `iceberg.tables.dynamic-enabled` is `false` (the default) then you must specify `iceberg.tables`. If
 `iceberg.tables.dynamic-enabled` is `true` then you must specify `iceberg.tables.route-field` which will
-contain the name of the table. Enabling `iceberg.tables.upsert-mode-enabled` will cause all appends to be
-preceded by an equality delete. Both CDC and upsert mode require an Iceberg V2 table with identity fields
-defined.
+contain the name of the table. With no CDC field configured, enabling
+`iceberg.tables.upsert-mode-enabled` causes each record to be preceded by an equality delete.
+Both CDC and upsert mode require an Iceberg V2 table with identity fields defined.
+
+When `iceberg.tables.cdc-field` is also set, the CDC operation takes precedence: `I` appends, `U`
+deletes then inserts, and `D` deletes, even if upsert mode is enabled. A missing or unrecognized
+operation is treated as an insert. Ensure the CDC operation field reaches the sink correctly.
 
 ## Row mutation modes (merge-on-read and copy-on-write)
 
@@ -263,12 +267,30 @@ when a file is rewritten.
   keep their partition and spec. Within one commit interval, a worker remembers which partition holds the
   latest row of each key, so a change after a partition move replaces that row, and an insert of a key that
   the worker already wrote replaces the earlier row.
-* Merge-on-read behavior is unchanged: its equality deletes only apply to data files of the same partition
+* Merge-on-read equality deletes only apply to data files of the same partition
   spec and partition, so an update that moves a key to another partition, or rows in files of an older
   partition spec, can leave the old row in place. Use copy-on-write, or partition only by columns derived
   from the identifier columns (for example `bucket(id, 16)`), if keys can move between partitions.
 * On format version 3 tables, rows carried over into a rewritten file keep their `_row_id` and
   `_last_updated_sequence_number`. Updated rows get new row IDs, as with merge-on-read.
+
+**Merge-on-read recovery.** If results from multiple commit cycles, or multiple results from the same
+worker, are buffered for a table, the coordinator commits them as ordered row deltas within one Iceberg
+transaction. Later equality deletes can then remove matching rows from earlier results. The normal
+single-result commit path is unchanged. Only the last snapshot records the control-topic checkpoint;
+ordinary readers see the transaction's final snapshot, while intermediate snapshots can appear in
+snapshot history. Each result creates a snapshot, so a long backlog can increase metadata size and
+commit time. A failed transaction keeps its worker results for retry.
+
+Results of a single sender are ordered by their control-topic positions. When ordered results contain
+multiple senders, the coordinator reads the result files to check whether the same key was changed by
+different senders. If so, it rejects the table commit rather than guessing their order. This can happen
+after a task restart or rebalance as well as when source-key affinity is violated. Pending results remain
+buffered and require manual resolution. The validation adds file reads and memory use during recovery.
+This does not establish a source order across Kafka partitions or change the semantics of CDC inserts.
+Regular same-cycle results from different workers still share a row delta and rely on key affinity:
+Iceberg identifier fields do not enforce uniqueness, and the same key written by multiple workers can
+still produce duplicates.
 
 **Ordering and key affinity.** The connector does not know a global source order. The coordinator only
 knows the order of the results of one worker task (one producer writing to one control topic partition),
@@ -291,8 +313,8 @@ commits no snapshot for that table, when:
 * equality delete files of one commit use different equality fields.
 
 A rejected table commit is retried, and rejected again, on every commit cycle. The error names the table
-and key. It needs manual resolution; changing the mode to merge-on-read commits the pending results, but
-with the merge-on-read semantics described above, which may not be correct for the conflicting key.
+and key. It needs manual resolution. Changing to merge-on-read is not a safe automatic resolution:
+ordered merge-on-read recovery also rejects keys whose order across senders cannot be established.
 
 What a rejected (or otherwise failed) table commit means for the connector state:
 
